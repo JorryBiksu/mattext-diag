@@ -15,9 +15,19 @@ typedef HRESULT(WINAPI* ResetFn)(
     IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
 typedef HRESULT(WINAPI* CreateTextureFn)(
     IDirect3DDevice9*, UINT, UINT, UINT, DWORD, D3DFORMAT, D3DPOOL, IDirect3DTexture9**, HANDLE*);
+typedef HRESULT(WINAPI* UpdateSurfaceFn)(
+    IDirect3DDevice9*, IDirect3DSurface9*, const RECT*, IDirect3DSurface9*, const POINT*);
+typedef HRESULT(WINAPI* UpdateTextureFn)(
+    IDirect3DDevice9*, IDirect3DBaseTexture9*, IDirect3DBaseTexture9*);
+typedef HRESULT(WINAPI* StretchRectFn)(
+    IDirect3DDevice9*, IDirect3DSurface9*, const RECT*, IDirect3DSurface9*, const RECT*, D3DTEXTUREFILTERTYPE);
 typedef HRESULT(WINAPI* SetRenderTargetFn)(
     IDirect3DDevice9*, DWORD, IDirect3DSurface9*);
 typedef HRESULT(WINAPI* EndSceneFn)(IDirect3DDevice9*);
+typedef HRESULT(WINAPI* CreateStateBlockFn)(
+    IDirect3DDevice9*, D3DSTATEBLOCKTYPE, IDirect3DStateBlock9**);
+typedef HRESULT(WINAPI* EndStateBlockFn)(
+    IDirect3DDevice9*, IDirect3DStateBlock9**);
 typedef HRESULT(WINAPI* SetTextureFn)(
     IDirect3DDevice9*, DWORD, IDirect3DBaseTexture9*);
 typedef HRESULT(WINAPI* DrawPrimitiveFn)(
@@ -33,8 +43,13 @@ struct VtblHook {
     void**                   vtbl;
     ResetFn                  origReset;
     CreateTextureFn          origCreateTexture;
+    UpdateSurfaceFn          origUpdateSurface;
+    UpdateTextureFn          origUpdateTexture;
+    StretchRectFn            origStretchRect;
     SetRenderTargetFn        origSetRT;
     EndSceneFn               origEndScene;
+    CreateStateBlockFn       origCreateSB;
+    EndStateBlockFn          origEndSB;
     SetTextureFn             origSetTexture;
     DrawPrimitiveFn          origDP;
     DrawIndexedPrimitiveFn   origDIP;
@@ -49,10 +64,16 @@ struct VtblHook {
     volatile LONG            ctHits;
     volatile LONG            rtHits;
     volatile LONG            fStHits;
+    volatile LONG            fDirectStHits;
     volatile LONG            fDpHits;
     volatile LONG            fDipHits;
     volatile LONG            fDpupHits;
     volatile LONG            fDipupHits;
+    volatile LONG            fUpdSurfHits;
+    volatile LONG            fUpdTexHits;
+    volatile LONG            fStretchHits;
+    volatile LONG            fCreateSBHits;
+    volatile LONG            fEndSBHits;
 };
 
 static const int MAX_VTBL_HOOKS = 16;
@@ -60,10 +81,15 @@ static VtblHook      g_hooks[MAX_VTBL_HOOKS];
 static volatile LONG g_hookCount     = 0;
 static volatile LONG g_activeDev     = 0;
 static volatile LONG g_activeHookIdx = -1;
-static volatile LONG g_stripMode     = 0; // 0=normal, 1=non-FourCC non-RT, 2=FourCC, 3=RT<=1024
+static volatile LONG g_stripMode     = 0; // 0=normal, 1=non-FourCC non-RT, 2=FourCC, 3=RT non-FS, 4=ALL non-FS
+static volatile LONG g_bbW           = 1920;
+static volatile LONG g_bbH           = 1080;
+static volatile LONG g_texProbedMask = 0;
+static DWORD         g_tlsStDepth    = TLS_OUT_OF_INDEXES;
 
 static CRITICAL_SECTION g_cs;
 static CRITICAL_SECTION g_logCs;
+static CRITICAL_SECTION g_hookCs;
 static volatile bool    g_csReady        = false;
 static volatile LONG    g_triggerCapture = 0;
 static volatile LONG    g_dumpsDone      = 0;
@@ -75,6 +101,9 @@ struct RTRec {
     D3DSURFACE_DESC    desc;
     DWORD              levels;
     uint32_t           hiMask;
+    uint32_t           stMask;
+    uint32_t           stDirMask;
+    char               tMod[48];
     DWORD              hitCount;
     DWORD              lastTick;
     bool               lastPS;
@@ -84,6 +113,7 @@ struct RTRec {
 
 struct TexRec {
     uint32_t           hiMask;
+    uint32_t           directMask;
     DWORD              hitCount;
     IDirect3DTexture9* tex;
     uintptr_t          ptr;
@@ -93,6 +123,35 @@ struct TexRec {
     bool               hasPS;
     bool               hasVS;
     int                rtIdx;
+    char               tMod[48];
+};
+
+struct ImgStats {
+    DWORD       diffRgb;
+    DWORD       diffRaw;
+    UINT        minA;
+    UINT        maxA;
+    DWORD       blackOpaque;
+    DWORD       whiteOpaque;
+    const char* tag;
+};
+
+struct DepthGuard {
+    DWORD tls;
+    bool  isTop;
+    explicit DepthGuard(DWORD tlsIdx) : tls(tlsIdx), isTop(true) {
+        if (tls != TLS_OUT_OF_INDEXES) {
+            intptr_t d = (intptr_t)TlsGetValue(tls);
+            isTop = (d == 0);
+            TlsSetValue(tls, (LPVOID)(d + 1));
+        }
+    }
+    ~DepthGuard() {
+        if (tls != TLS_OUT_OF_INDEXES) {
+            intptr_t d = (intptr_t)TlsGetValue(tls);
+            if (d > 0) TlsSetValue(tls, (LPVOID)(d - 1));
+        }
+    }
 };
 
 static std::vector<RTRec>  g_rtList;
@@ -101,14 +160,26 @@ static std::vector<TexRec> g_fourcc;
 
 static volatile LONG g_skipFloatFmt  = 0;
 static volatile LONG g_skipNonTex    = 0;
+static volatile LONG g_skipQIFail    = 0;
+static volatile LONG g_skipDescFail  = 0;
 static volatile LONG g_rtSetTexMatch = 0;
 
 static HRESULT WINAPI Hook_Reset(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
 static HRESULT WINAPI Hook_CreateTexture(
     IDirect3DDevice9*, UINT, UINT, UINT, DWORD, D3DFORMAT, D3DPOOL, IDirect3DTexture9**, HANDLE*);
+static HRESULT WINAPI Hook_UpdateSurface(
+    IDirect3DDevice9*, IDirect3DSurface9*, const RECT*, IDirect3DSurface9*, const POINT*);
+static HRESULT WINAPI Hook_UpdateTexture(
+    IDirect3DDevice9*, IDirect3DBaseTexture9*, IDirect3DBaseTexture9*);
+static HRESULT WINAPI Hook_StretchRect(
+    IDirect3DDevice9*, IDirect3DSurface9*, const RECT*, IDirect3DSurface9*, const RECT*, D3DTEXTUREFILTERTYPE);
 static HRESULT WINAPI Hook_SetRenderTarget(
     IDirect3DDevice9*, DWORD, IDirect3DSurface9*);
 static HRESULT WINAPI Hook_EndScene(IDirect3DDevice9*);
+static HRESULT WINAPI Hook_CreateStateBlock(
+    IDirect3DDevice9*, D3DSTATEBLOCKTYPE, IDirect3DStateBlock9**);
+static HRESULT WINAPI Hook_EndStateBlock(
+    IDirect3DDevice9*, IDirect3DStateBlock9**);
 static HRESULT WINAPI Hook_SetTexture(
     IDirect3DDevice9*, DWORD, IDirect3DBaseTexture9*);
 static HRESULT WINAPI Hook_DrawPrimitive(
@@ -119,6 +190,8 @@ static HRESULT WINAPI Hook_DrawPrimitiveUP(
     IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, const void*, UINT);
 static HRESULT WINAPI Hook_DrawIndexedPrimitiveUP(
     IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void*, D3DFORMAT, const void*, UINT);
+
+static int InstallVtblHook(IDirect3DDevice9* dev, const char* tag);
 
 static bool IsReadablePtr(const void* p, size_t len) {
     if (!p) return false;
@@ -166,6 +239,19 @@ static void GetOwnerModule(void* addr, char* out, size_t outSize) {
     snprintf(out, outSize, "unknown(0x%08lX)", (unsigned long)(uintptr_t)addr);
 }
 
+static void GetObjMod(const void* obj, char* out, size_t outSize) {
+    if (!IsReadablePtr(obj, sizeof(void*))) {
+        snprintf(out, outSize, "badptr");
+        return;
+    }
+    void** vtbl = *(void***)obj;
+    if (!IsReadablePtr(vtbl, sizeof(void*))) {
+        snprintf(out, outSize, "badvtbl");
+        return;
+    }
+    GetOwnerModule(vtbl[0], out, outSize);
+}
+
 static VtblHook* FindHook(IDirect3DDevice9* dev, int* outIdx = nullptr) {
     if (!dev) return nullptr;
     void** vtbl = *(void***)dev;
@@ -179,9 +265,42 @@ static VtblHook* FindHook(IDirect3DDevice9* dev, int* outIdx = nullptr) {
     return nullptr;
 }
 
+static void TryHookDevice(IDirect3DDevice9* d, const char* tag) {
+    if (!d || !IsReadablePtr(d, sizeof(void*))) return;
+    if (FindHook(d) != nullptr) return;
+    InstallVtblHook(d, tag);
+}
+
+static void ProbeDeviceFromSurf(IDirect3DSurface9* pSurf, const char* tag) {
+    if (!pSurf) return;
+    IDirect3DDevice9* d = nullptr;
+    if (SUCCEEDED(pSurf->GetDevice(&d)) && d) {
+        TryHookDevice(d, tag);
+        d->Release();
+    }
+}
+
+static void ProbeDeviceFromTex(IDirect3DBaseTexture9* pTex, const char* tag) {
+    if (!pTex) return;
+    IDirect3DDevice9* d = nullptr;
+    if (SUCCEEDED(pTex->GetDevice(&d)) && d) {
+        TryHookDevice(d, tag);
+        d->Release();
+    }
+}
+
 static bool IsFloatOrDepthFmt(DWORD fmt) {
     if (fmt >= 111 && fmt <= 116) return true; // R16F..A32B32G32R32F
     if (fmt >= 70 && fmt <= 84) return true;   // Depth/Stencil
+    return false;
+}
+
+static bool IsFullscreenBuf(UINT w, UINT h) {
+    UINT bbw = (UINT)g_bbW;
+    UINT bbh = (UINT)g_bbH;
+    if (bbw == 0 || bbh == 0) return false;
+    if (w == bbw && h == bbh) return true;
+    if (w == (bbw / 2) && h == (bbh / 2)) return true;
     return false;
 }
 
@@ -202,6 +321,10 @@ static void FormatToStr(DWORD fmt, char* out, size_t outSize) {
 
 static void MaskToStr(uint32_t mask, char* out, size_t outSize) {
     size_t pos = 0;
+    if (mask == 0) {
+        snprintf(out, outSize, "-");
+        return;
+    }
     if (pos + 1 < outSize) out[pos++] = 'h';
     for (int i = 0; i < MAX_VTBL_HOOKS && pos + 2 < outSize; ++i) {
         if (mask & (1u << i)) {
@@ -209,7 +332,6 @@ static void MaskToStr(uint32_t mask, char* out, size_t outSize) {
             else out[pos++] = (char)('a' + (i - 10));
         }
     }
-    if (pos == 1 && pos + 1 < outSize) out[pos++] = '-';
     out[pos] = '\0';
 }
 
@@ -231,9 +353,9 @@ static void ReleaseAllTrackedRTs() {
     }
 }
 
-static void DeleteOldV4Bmps() {
+static void DeleteOldV5Bmps() {
     WIN32_FIND_DATAA fd{};
-    HANDLE h = FindFirstFileA("mattext_dump\\v4_*.bmp", &fd);
+    HANDLE h = FindFirstFileA("mattext_dump\\v5_*.bmp", &fd);
     if (h == INVALID_HANDLE_VALUE) return;
     do {
         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
@@ -245,9 +367,60 @@ static void DeleteOldV4Bmps() {
     FindClose(h);
 }
 
-static bool WriteBmp32(const char* path, const BYTE* src, INT pitch, UINT w, UINT h, DWORD* outDiff) {
-    if (outDiff) *outDiff = 0;
-    if (!src || pitch <= 0 || w == 0 || h == 0) return false;
+static bool WriteBmp32Smart(
+    const char* path, const BYTE* src, INT pitch, UINT w, UINT h, bool isArgb, ImgStats* outSt) {
+    ImgStats st{};
+    st.minA = 255;
+    st.maxA = 0;
+    st.tag  = "XRGB";
+    if (outSt) *outSt = st;
+    if (!src || pitch <= 0 || w == 0 || h == 0 || (UINT)pitch < w * 4) return false;
+
+    uint32_t firstRaw = 0, firstRgb = 0;
+    bool hasFirst = false;
+
+    for (UINT y = 0; y < h; ++y) {
+        const uint32_t* px = (const uint32_t*)(src + (size_t)y * (size_t)pitch);
+        for (UINT x = 0; x < w; ++x) {
+            uint32_t p = px[x];
+            uint32_t rgb = p & 0x00FFFFFFu;
+            UINT a = isArgb ? ((p >> 24) & 0xFFu) : 255u;
+            UINT r = (p >> 16) & 0xFFu;
+            UINT g = (p >> 8)  & 0xFFu;
+            UINT b = p & 0xFFu;
+
+            if (!hasFirst) {
+                firstRaw = p;
+                firstRgb = rgb;
+                hasFirst = true;
+            } else {
+                if (p != firstRaw) st.diffRaw++;
+                if (rgb != firstRgb) st.diffRgb++;
+            }
+            if (a < st.minA) st.minA = a;
+            if (a > st.maxA) st.maxA = a;
+            if (a > 128) {
+                if (r < 40 && g < 40 && b < 40) st.blackOpaque++;
+                if (r > 215 && g > 215 && b > 215) st.whiteOpaque++;
+            }
+        }
+    }
+
+    int mode = 0; // 0=force opaque XRGB, 1=all alpha 0 -> show raw RGB, 2=composite checkerboard
+    if (!isArgb) {
+        st.tag = "XRGB";
+        mode = 0;
+    } else if (st.maxA == 0) {
+        st.tag = "A=0!";
+        mode = 1;
+    } else if (st.minA < 255) {
+        st.tag = "CHK";
+        mode = 2;
+    } else {
+        st.tag = "OPQ";
+        mode = 0;
+    }
+
     FILE* f = fopen(path, "wb");
     if (!f) return false;
 
@@ -271,21 +444,34 @@ static bool WriteBmp32(const char* path, const BYTE* src, INT pitch, UINT w, UIN
     fwrite(&bfh, sizeof(bfh), 1, f);
     fwrite(&bih, sizeof(bih), 1, f);
 
-    uint32_t firstPx = 0;
-    bool hasFirst = false;
-    DWORD diffCount = 0;
-
+    std::vector<uint32_t> rowBuf(w);
     for (UINT y = 0; y < h; ++y) {
-        const BYTE* row = src + (size_t)y * (size_t)pitch;
-        const uint32_t* px = (const uint32_t*)row;
+        const uint32_t* px = (const uint32_t*)(src + (size_t)y * (size_t)pitch);
         for (UINT x = 0; x < w; ++x) {
-            if (!hasFirst) { firstPx = px[x]; hasFirst = true; }
-            else if (px[x] != firstPx) diffCount++;
+            uint32_t p = px[x];
+            if (mode == 2) {
+                UINT a = (p >> 24) & 0xFFu;
+                UINT r = (p >> 16) & 0xFFu;
+                UINT g = (p >> 8)  & 0xFFu;
+                UINT b = p & 0xFFu;
+                bool light = (((x >> 3) ^ (y >> 3)) & 1u) != 0;
+                // Teal checkerboard: teks hitam & teks putih sama-sama kontras
+                UINT bgR = light ? 30u  : 20u;
+                UINT bgG = light ? 158u : 110u;
+                UINT bgB = light ? 158u : 110u;
+                UINT oR = (r * a + bgR * (255u - a)) / 255u;
+                UINT oG = (g * a + bgG * (255u - a)) / 255u;
+                UINT oB = (b * a + bgB * (255u - a)) / 255u;
+                rowBuf[x] = 0xFF000000u | (oR << 16) | (oG << 8) | oB;
+            } else {
+                rowBuf[x] = 0xFF000000u | (p & 0x00FFFFFFu);
+            }
         }
-        fwrite(row, 1, rowBytes, f);
+        fwrite(rowBuf.data(), 1, rowBytes, f);
     }
+
     fclose(f);
-    if (outDiff) *outDiff = diffCount;
+    if (outSt) *outSt = st;
     return true;
 }
 
@@ -300,8 +486,7 @@ static uint32_t Rgb565ToBgra(uint16_t c) {
 }
 
 static bool DecodeDxtToBmp32(
-    const BYTE* src, INT pitch, UINT w, UINT h, D3DFORMAT fmt, const char* path, DWORD* outDiff) {
-    if (outDiff) *outDiff = 0;
+    const BYTE* src, INT pitch, UINT w, UINT h, D3DFORMAT fmt, const char* path, ImgStats* outSt) {
     if (!src || pitch <= 0 || w == 0 || h == 0 || w > 2048 || h > 2048) return false;
     bool isDxt1 = (fmt == D3DFMT_DXT1);
     bool isDxt3 = (fmt == D3DFMT_DXT3);
@@ -388,13 +573,12 @@ static bool DecodeDxtToBmp32(
         }
     }
 
-    return WriteBmp32(path, (const BYTE*)img.data(), (INT)(w * 4), w, h, outDiff);
+    return WriteBmp32Smart(path, (const BYTE*)img.data(), (INT)(w * 4), w, h, true, outSt);
 }
 
 static bool SaveTexAnyBmp(
     IDirect3DDevice9* dev, IDirect3DTexture9* tex, const D3DSURFACE_DESC& desc,
-    const char* path, DWORD* outDiff, char* errOut, size_t errSize) {
-    if (outDiff) *outDiff = 0;
+    const char* path, ImgStats* outSt, char* errOut, size_t errSize) {
     if (errOut && errSize) errOut[0] = '\0';
 
     if (desc.MultiSampleType != D3DMULTISAMPLE_NONE) {
@@ -407,6 +591,7 @@ static bool SaveTexAnyBmp(
     }
 
     if (desc.Format == D3DFMT_A8R8G8B8 || desc.Format == D3DFMT_X8R8G8B8) {
+        bool isArgb = (desc.Format == D3DFMT_A8R8G8B8);
         if (desc.Pool == D3DPOOL_DEFAULT && (desc.Usage & D3DUSAGE_RENDERTARGET)) {
             IDirect3DSurface9* src = nullptr;
             HRESULT hr = tex->GetSurfaceLevel(0, &src);
@@ -427,7 +612,7 @@ static bool SaveTexAnyBmp(
                 D3DLOCKED_RECT lr{};
                 hr = sys->LockRect(&lr, nullptr, D3DLOCK_READONLY);
                 if (SUCCEEDED(hr)) {
-                    ok = WriteBmp32(path, (const BYTE*)lr.pBits, lr.Pitch, desc.Width, desc.Height, outDiff);
+                    ok = WriteBmp32Smart(path, (const BYTE*)lr.pBits, lr.Pitch, desc.Width, desc.Height, isArgb, outSt);
                     sys->UnlockRect();
                     if (!ok) snprintf(errOut, errSize, "FAIL_WRITE");
                 } else {
@@ -444,7 +629,7 @@ static bool SaveTexAnyBmp(
             D3DLOCKED_RECT lr{};
             HRESULT hr = tex->LockRect(0, &lr, nullptr, D3DLOCK_READONLY);
             if (SUCCEEDED(hr)) {
-                bool ok = WriteBmp32(path, (const BYTE*)lr.pBits, lr.Pitch, desc.Width, desc.Height, outDiff);
+                bool ok = WriteBmp32Smart(path, (const BYTE*)lr.pBits, lr.Pitch, desc.Width, desc.Height, isArgb, outSt);
                 tex->UnlockRect(0);
                 if (!ok) snprintf(errOut, errSize, "FAIL_WRITE");
                 return ok;
@@ -461,7 +646,7 @@ static bool SaveTexAnyBmp(
             D3DLOCKED_RECT lr{};
             HRESULT hr = tex->LockRect(0, &lr, nullptr, D3DLOCK_READONLY);
             if (SUCCEEDED(hr)) {
-                bool ok = DecodeDxtToBmp32((const BYTE*)lr.pBits, lr.Pitch, desc.Width, desc.Height, desc.Format, path, outDiff);
+                bool ok = DecodeDxtToBmp32((const BYTE*)lr.pBits, lr.Pitch, desc.Width, desc.Height, desc.Format, path, outSt);
                 tex->UnlockRect(0);
                 if (!ok) snprintf(errOut, errSize, "FAIL_DXT_DEC");
                 return ok;
@@ -481,6 +666,7 @@ static HRESULT WINAPI Hook_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* p
     VtblHook* hk = FindHook(dev);
     if (!hk || !hk->origReset) return D3DERR_INVALIDCALL;
     ReleaseAllTrackedRTs();
+    InterlockedExchange(&g_texProbedMask, 0);
     StartupLog("Reset dipanggil -> tracked RT dilepas aman");
     return hk->origReset(dev, pPP);
 }
@@ -492,6 +678,48 @@ static HRESULT WINAPI Hook_CreateTexture(
     if (!hk || !hk->origCreateTexture) return D3DERR_INVALIDCALL;
     InterlockedIncrement(&hk->ctHits);
     return hk->origCreateTexture(dev, w, h, levels, usage, fmt, pool, ppTex, pShared);
+}
+
+static HRESULT WINAPI Hook_UpdateSurface(
+    IDirect3DDevice9* dev, IDirect3DSurface9* pSrc, const RECT* pSR,
+    IDirect3DSurface9* pDst, const POINT* pDP) {
+    VtblHook* hk = FindHook(dev);
+    if (!hk || !hk->origUpdateSurface) return D3DERR_INVALIDCALL;
+    if (g_capturing) InterlockedIncrement(&hk->fUpdSurfHits);
+    return hk->origUpdateSurface(dev, pSrc, pSR, pDst, pDP);
+}
+
+static HRESULT WINAPI Hook_UpdateTexture(
+    IDirect3DDevice9* dev, IDirect3DBaseTexture9* pSrc, IDirect3DBaseTexture9* pDst) {
+    VtblHook* hk = FindHook(dev);
+    if (!hk || !hk->origUpdateTexture) return D3DERR_INVALIDCALL;
+    if (g_capturing) InterlockedIncrement(&hk->fUpdTexHits);
+    return hk->origUpdateTexture(dev, pSrc, pDst);
+}
+
+static HRESULT WINAPI Hook_StretchRect(
+    IDirect3DDevice9* dev, IDirect3DSurface9* pSrc, const RECT* pSR,
+    IDirect3DSurface9* pDst, const RECT* pDR, D3DTEXTUREFILTERTYPE filter) {
+    VtblHook* hk = FindHook(dev);
+    if (!hk || !hk->origStretchRect) return D3DERR_INVALIDCALL;
+    if (g_capturing) InterlockedIncrement(&hk->fStretchHits);
+    return hk->origStretchRect(dev, pSrc, pSR, pDst, pDR, filter);
+}
+
+static HRESULT WINAPI Hook_CreateStateBlock(
+    IDirect3DDevice9* dev, D3DSTATEBLOCKTYPE type, IDirect3DStateBlock9** ppSB) {
+    VtblHook* hk = FindHook(dev);
+    if (!hk || !hk->origCreateSB) return D3DERR_INVALIDCALL;
+    if (g_capturing) InterlockedIncrement(&hk->fCreateSBHits);
+    return hk->origCreateSB(dev, type, ppSB);
+}
+
+static HRESULT WINAPI Hook_EndStateBlock(
+    IDirect3DDevice9* dev, IDirect3DStateBlock9** ppSB) {
+    VtblHook* hk = FindHook(dev);
+    if (!hk || !hk->origEndSB) return D3DERR_INVALIDCALL;
+    if (g_capturing) InterlockedIncrement(&hk->fEndSBHits);
+    return hk->origEndSB(dev, ppSB);
 }
 
 static HRESULT WINAPI Hook_SetRenderTarget(IDirect3DDevice9* dev, DWORD idx, IDirect3DSurface9* pRT) {
@@ -534,12 +762,28 @@ static HRESULT WINAPI Hook_SetRenderTarget(IDirect3DDevice9* dev, DWORD idx, IDi
                     } else if (g_rtList.size() < 64) {
                         D3DSURFACE_DESC tdesc = sdesc;
                         tex->GetLevelDesc(0, &tdesc);
-                        g_rtList.push_back({ tex, (uintptr_t)tex, tdesc, tex->GetLevelCount(),
-                            (1u << hi), 1, tick, hasPS, hasVS, false });
+                        RTRec rec{};
+                        rec.tex      = tex;
+                        rec.ptr      = (uintptr_t)tex;
+                        rec.desc     = tdesc;
+                        rec.levels   = tex->GetLevelCount();
+                        rec.hiMask   = (1u << hi);
+                        rec.hitCount = 1;
+                        rec.lastTick = tick;
+                        rec.lastPS   = hasPS;
+                        rec.lastVS   = hasVS;
+                        GetObjMod(tex, rec.tMod, sizeof(rec.tMod));
+                        g_rtList.push_back(rec);
                         keepRef = true;
                     }
                     LeaveCriticalSection(&g_cs);
-                    if (!keepRef) tex->Release();
+
+                    if (keepRef) {
+                        ProbeDeviceFromSurf(pRT, "rt-GetDevice");
+                        ProbeDeviceFromTex(tex, "rtTex-GetDevice");
+                    } else {
+                        tex->Release();
+                    }
                 }
             }
         }
@@ -585,23 +829,45 @@ static HRESULT WINAPI Hook_SetTexture(IDirect3DDevice9* dev, DWORD stage, IDirec
     VtblHook* hk = FindHook(dev, &hi);
     if (!hk || !hk->origSetTexture) return D3DERR_INVALIDCALL;
 
-    LONG sm = g_stripMode;
+    DepthGuard dg(g_tlsStDepth);
+    LONG sm  = g_stripMode;
     bool cap = g_capturing;
 
-    if (cap) InterlockedIncrement(&hk->fStHits);
+    if (cap) {
+        InterlockedIncrement(&hk->fStHits);
+        if (dg.isTop) InterlockedIncrement(&hk->fDirectStHits);
+    }
 
-    if ((cap || sm != 0) && pTex) {
-        if (pTex->GetType() != D3DRTYPE_TEXTURE) {
+    if (pTex && hi >= 0 && hi < MAX_VTBL_HOOKS) {
+        LONG bit = (1L << hi);
+        if ((g_texProbedMask & bit) == 0 && IsReadablePtr(pTex, sizeof(void*))) {
+            g_texProbedMask |= bit;
+            ProbeDeviceFromTex(pTex, "stTex-GetDevice");
+        }
+    }
+
+    if ((cap || sm != 0) && pTex && IsReadablePtr(pTex, sizeof(void*))) {
+        D3DRESOURCETYPE rt = pTex->GetType();
+        if (rt != D3DRTYPE_TEXTURE) {
             if (cap) InterlockedIncrement(&g_skipNonTex);
+            if (sm == 4) return hk->origSetTexture(dev, stage, nullptr);
         } else {
             IDirect3DTexture9* tex = nullptr;
-            if (SUCCEEDED(pTex->QueryInterface(__uuidof(IDirect3DTexture9), (void**)&tex)) && tex) {
+            if (FAILED(pTex->QueryInterface(__uuidof(IDirect3DTexture9), (void**)&tex)) || !tex) {
+                if (cap) InterlockedIncrement(&g_skipQIFail);
+                if (sm == 4) return hk->origSetTexture(dev, stage, nullptr);
+            } else {
                 D3DSURFACE_DESC desc{};
-                if (SUCCEEDED(tex->GetLevelDesc(0, &desc))) {
+                if (FAILED(tex->GetLevelDesc(0, &desc))) {
+                    if (cap) InterlockedIncrement(&g_skipDescFail);
+                    tex->Release();
+                    if (sm == 4) return hk->origSetTexture(dev, stage, nullptr);
+                } else {
                     DWORD fmt     = (DWORD)desc.Format;
                     bool isFourCC = (fmt > 200);
                     bool isFloat  = IsFloatOrDepthFmt(fmt);
                     bool isRT     = (desc.Usage & D3DUSAGE_RENDERTARGET) != 0;
+                    bool isFS     = IsFullscreenBuf(desc.Width, desc.Height);
 
                     if (cap) {
                         if (isFloat) {
@@ -615,12 +881,15 @@ static HRESULT WINAPI Hook_SetTexture(IDirect3DDevice9* dev, DWORD stage, IDirec
                             int rtIdx = FindTrackedRTIdxUnlocked((uintptr_t)tex);
                             if (rtIdx >= 0) {
                                 g_rtList[rtIdx].seenInFrameST = true;
+                                g_rtList[rtIdx].stMask |= (1u << hi);
+                                if (dg.isTop) g_rtList[rtIdx].stDirMask |= (1u << hi);
                                 InterlockedIncrement(&g_rtSetTexMatch);
                             }
                             auto it = std::find_if(vec.begin(), vec.end(),
                                 [tex](const TexRec& e) { return e.ptr == (uintptr_t)tex; });
                             if (it != vec.end()) {
                                 it->hiMask |= (1u << hi);
+                                if (dg.isTop) it->directMask |= (1u << hi);
                                 it->hitCount++;
                                 if (it->rtIdx < 0 && rtIdx >= 0) it->rtIdx = rtIdx;
                             } else if (vec.size() < capMax) {
@@ -643,33 +912,44 @@ static HRESULT WINAPI Hook_SetTexture(IDirect3DDevice9* dev, DWORD stage, IDirec
                                     [tex](const TexRec& e) { return e.ptr == (uintptr_t)tex; });
                                 if (it2 != vec.end()) {
                                     it2->hiMask |= (1u << hi);
+                                    if (dg.isTop) it2->directMask |= (1u << hi);
                                     it2->hitCount++;
                                 } else if (vec.size() < capMax) {
                                     int rtIdx2 = FindTrackedRTIdxUnlocked((uintptr_t)tex);
+                                    TexRec tr{};
+                                    tr.hiMask     = (1u << hi);
+                                    tr.directMask = dg.isTop ? (1u << hi) : 0;
+                                    tr.hitCount   = 1;
                                     tex->AddRef();
-                                    vec.push_back({ (1u << hi), 1, tex, (uintptr_t)tex, desc,
-                                        tex->GetLevelCount(), stage, hasPS, hasVS, rtIdx2 });
+                                    tr.tex        = tex;
+                                    tr.ptr        = (uintptr_t)tex;
+                                    tr.desc       = desc;
+                                    tr.levels     = tex->GetLevelCount();
+                                    tr.stage      = stage;
+                                    tr.hasPS      = hasPS;
+                                    tr.hasVS      = hasVS;
+                                    tr.rtIdx      = rtIdx2;
+                                    GetObjMod(tex, tr.tMod, sizeof(tr.tMod));
+                                    vec.push_back(tr);
                                 }
                                 LeaveCriticalSection(&g_cs);
                             }
                         }
                     }
 
-                    // F11 strip bekerja di semua hook (h0, h1, h2)
-                    // Melindungi RT layar penuh (>=960x540) supaya Proper Shaders tidak gelap
                     if (sm != 0) {
                         bool drop = false;
                         if (sm == 1 && !isFourCC && !isRT && !isFloat) drop = true;
                         else if (sm == 2 && isFourCC) drop = true;
-                        else if (sm == 3 && isRT && !isFloat &&
-                                 desc.Width <= 1024 && desc.Height <= 1024 && desc.Height >= 16) drop = true;
+                        else if (sm == 3 && isRT && !isFloat && !isFS) drop = true;
+                        else if (sm == 4 && !isFS) drop = true;
                         if (drop) {
                             tex->Release();
                             return hk->origSetTexture(dev, stage, nullptr);
                         }
                     }
+                    tex->Release();
                 }
-                tex->Release();
             }
         }
     }
@@ -692,7 +972,24 @@ static HRESULT WINAPI Hook_EndScene(IDirect3DDevice9* dev) {
         if (g_capturing) {
             g_capturing = false;
             CreateDirectoryA("mattext_dump", nullptr);
-            DeleteOldV4Bmps();
+            DeleteOldV5Bmps();
+
+            // Probe backbuffer & RT0 untuk mencari device d3d9.dll asli (jika terbungkus)
+            IDirect3DSurface9* bb = nullptr;
+            if (SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
+                D3DSURFACE_DESC bd{};
+                if (SUCCEEDED(bb->GetDesc(&bd)) && bd.Width > 0 && bd.Height > 0) {
+                    InterlockedExchange(&g_bbW, (LONG)bd.Width);
+                    InterlockedExchange(&g_bbH, (LONG)bd.Height);
+                }
+                ProbeDeviceFromSurf(bb, "bb-GetDevice");
+                bb->Release();
+            }
+            IDirect3DSurface9* rt0 = nullptr;
+            if (SUCCEEDED(dev->GetRenderTarget(0, &rt0)) && rt0) {
+                ProbeDeviceFromSurf(rt0, "rt0-GetDevice");
+                rt0->Release();
+            }
 
             std::vector<RTRec>  localRTs;
             std::vector<TexRec> localUncomp;
@@ -716,40 +1013,50 @@ static HRESULT WINAPI Hook_EndScene(IDirect3DDevice9* dev) {
             int savedRT = 0, savedU = 0, savedDxt = 0;
 
             if (log) {
-                fprintf(log, "=== DIAG v2.4 (%02u:%02u:%02u) ===\n", st.wHour, st.wMinute, st.wSecond);
-                fprintf(log, "activeHook=h%d activeDev=0x%08lX curr 0xC97C28=0x%08lX stripMode=%ld\n",
-                    hi, (unsigned long)(uintptr_t)dev, (unsigned long)*(DWORD*)0xC97C28, (long)g_stripMode);
+                fprintf(log, "=== DIAG v2.5 (%02u:%02u:%02u) ===\n", st.wHour, st.wMinute, st.wSecond);
+                fprintf(log, "activeHook=h%d activeDev=0x%08lX curr 0xC97C28=0x%08lX bb=%ldx%ld stripMode=%ld\n",
+                    hi, (unsigned long)(uintptr_t)dev, (unsigned long)*(DWORD*)0xC97C28,
+                    (long)g_bbW, (long)g_bbH, (long)g_stripMode);
                 LONG hc = g_hookCount;
                 for (LONG i = 0; i < hc; ++i) {
                     const auto& h = g_hooks[i];
                     fprintf(log,
-                        "[h%ld] vtbl=0x%08lX esHits=%ld ctTotal=%ld rtTotal=%ld | CT=%s RT=%s ES=%s ST=%s DIP=%s | frame: ST=%ld DP=%ld DIP=%ld DPUP=%ld DIPUP=%ld\n",
+                        "[h%ld] vtbl=0x%08lX esHits=%ld ctTotal=%ld rtTotal=%ld | CT=%s RT=%s ES=%s ST=%s DIP=%s | "
+                        "frame: ST=%ld dirST=%ld DP=%ld DIP=%ld DPUP=%ld DIPUP=%ld updS=%ld updT=%ld str=%ld cSB=%ld eSB=%ld\n",
                         (long)i, (unsigned long)(uintptr_t)h.vtbl, (long)h.esHits, (long)h.ctHits, (long)h.rtHits,
                         h.ctMod, h.rtMod, h.esMod, h.stMod, h.dipMod,
-                        (long)h.fStHits, (long)h.fDpHits, (long)h.fDipHits, (long)h.fDpupHits, (long)h.fDipupHits);
+                        (long)h.fStHits, (long)h.fDirectStHits, (long)h.fDpHits, (long)h.fDipHits,
+                        (long)h.fDpupHits, (long)h.fDipupHits,
+                        (long)h.fUpdSurfHits, (long)h.fUpdTexHits, (long)h.fStretchHits,
+                        (long)h.fCreateSBHits, (long)h.fEndSBHits);
                 }
-                fprintf(log, "frame skipFloat=%ld skipNonTex=%ld rtSetTexMatches=%ld\n\n",
-                    (long)g_skipFloatFmt, (long)g_skipNonTex, (long)g_rtSetTexMatch);
+                fprintf(log, "frame skipFloat=%ld skipNonTex=%ld skipQI=%ld skipDesc=%ld rtSetTexMatches=%ld\n\n",
+                    (long)g_skipFloatFmt, (long)g_skipNonTex, (long)g_skipQIFail,
+                    (long)g_skipDescFail, (long)g_rtSetTexMatch);
 
                 fprintf(log, "--- Tracked SetRenderTarget non-float 16..1024 (%zu) ---\n", localRTs.size());
                 for (size_t i = 0; i < localRTs.size(); ++i) {
                     auto& r = localRTs[i];
-                    char fmtStr[16], maskStr[24], path[140], err[64];
+                    char fmtStr[16], rtMask[24], stMask[24], dirMask[24], path[140], err[64];
                     FormatToStr((DWORD)r.desc.Format, fmtStr, sizeof(fmtStr));
-                    MaskToStr(r.hiMask, maskStr, sizeof(maskStr));
-                    DWORD diff = 0;
-                    snprintf(path, sizeof(path), "mattext_dump\\v4_rt_%02zu_%ux%u_f%s_%s.bmp",
-                        i, r.desc.Width, r.desc.Height, fmtStr, maskStr);
-                    bool ok = SaveTexAnyBmp(dev, r.tex, r.desc, path, &diff, err, sizeof(err));
+                    MaskToStr(r.hiMask, rtMask, sizeof(rtMask));
+                    MaskToStr(r.stMask, stMask, sizeof(stMask));
+                    MaskToStr(r.stDirMask, dirMask, sizeof(dirMask));
+                    ImgStats ist{};
+                    snprintf(path, sizeof(path), "mattext_dump\\v5_rt_%02zu_%ux%u_f%s_%s.bmp",
+                        i, r.desc.Width, r.desc.Height, fmtStr, rtMask);
+                    bool ok = SaveTexAnyBmp(dev, r.tex, r.desc, path, &ist, err, sizeof(err));
                     if (ok) savedRT++;
-                    fprintf(log, "[RT %02zu] %s ptr=0x%08lX %ux%u L=%lu fmt=%s u=0x%lX p=%lu hits=%lu lastPS=%d lastVS=%d tick=%lu inST=%d -> %s",
-                        i, maskStr, (unsigned long)r.ptr, r.desc.Width, r.desc.Height,
+                    fprintf(log,
+                        "[RT %02zu] rt=%s st=%s dir=%s tmod=%s ptr=0x%08lX %ux%u L=%lu fmt=%s u=0x%lX p=%lu "
+                        "hits=%lu lastPS=%d lastVS=%d tick=%lu inST=%d -> %s",
+                        i, rtMask, stMask, dirMask, r.tMod, (unsigned long)r.ptr, r.desc.Width, r.desc.Height,
                         r.levels, fmtStr, (unsigned long)r.desc.Usage, (unsigned long)r.desc.Pool,
                         r.hitCount, r.lastPS ? 1 : 0, r.lastVS ? 1 : 0, r.lastTick,
                         r.seenInFrameST ? 1 : 0, ok ? path : err);
                     if (ok) {
-                        if (diff == 0) fprintf(log, " (SOLID!)");
-                        else fprintf(log, " (diff=%lu)", diff);
+                        fprintf(log, " [%s diffRgb=%lu A=%u..%u blk=%lu wht=%lu]",
+                            ist.tag, ist.diffRgb, ist.minA, ist.maxA, ist.blackOpaque, ist.whiteOpaque);
                     }
                     fprintf(log, "\n");
                 }
@@ -757,43 +1064,45 @@ static HRESULT WINAPI Hook_EndScene(IDirect3DDevice9* dev) {
                 fprintf(log, "\n--- Uncompressed textures bound this frame (%zu) ---\n", localUncomp.size());
                 for (size_t i = 0; i < localUncomp.size(); ++i) {
                     auto& e = localUncomp[i];
-                    char fmtStr[16], maskStr[24], path[140] = "-", err[64] = "";
+                    char fmtStr[16], maskStr[24], dirStr[24], path[140] = "-", err[64] = "";
                     FormatToStr((DWORD)e.desc.Format, fmtStr, sizeof(fmtStr));
                     MaskToStr(e.hiMask, maskStr, sizeof(maskStr));
-                    DWORD diff = 0;
+                    MaskToStr(e.directMask, dirStr, sizeof(dirStr));
+                    ImgStats ist{};
                     bool saved = false;
                     if (e.desc.Width >= 16 && e.desc.Height >= 16 && savedU < 80 &&
                         (e.desc.Format == D3DFMT_A8R8G8B8 || e.desc.Format == D3DFMT_X8R8G8B8)) {
-                        snprintf(path, sizeof(path), "mattext_dump\\v4_u_%02zu_%ux%u_f%s_%s.bmp",
+                        snprintf(path, sizeof(path), "mattext_dump\\v5_u_%02zu_%ux%u_f%s_%s.bmp",
                             i, e.desc.Width, e.desc.Height, fmtStr, maskStr);
-                        saved = SaveTexAnyBmp(dev, e.tex, e.desc, path, &diff, err, sizeof(err));
+                        saved = SaveTexAnyBmp(dev, e.tex, e.desc, path, &ist, err, sizeof(err));
                         if (saved) savedU++;
                         else snprintf(path, sizeof(path), "%s", err);
                     }
-                    fprintf(log, "[U %02zu] %s ptr=0x%08lX st=%lu calls=%lu %ux%u L=%lu fmt=%s u=0x%lX p=%lu PS=%d VS=%d rtIdx=%d -> %s",
-                        i, maskStr, (unsigned long)e.ptr, e.stage, e.hitCount, e.desc.Width, e.desc.Height,
-                        e.levels, fmtStr, (unsigned long)e.desc.Usage, (unsigned long)e.desc.Pool,
+                    fprintf(log,
+                        "[U %02zu] m=%s dir=%s tmod=%s ptr=0x%08lX st=%lu calls=%lu %ux%u L=%lu fmt=%s "
+                        "u=0x%lX p=%lu PS=%d VS=%d rtIdx=%d -> %s",
+                        i, maskStr, dirStr, e.tMod, (unsigned long)e.ptr, e.stage, e.hitCount,
+                        e.desc.Width, e.desc.Height, e.levels, fmtStr,
+                        (unsigned long)e.desc.Usage, (unsigned long)e.desc.Pool,
                         e.hasPS ? 1 : 0, e.hasVS ? 1 : 0, e.rtIdx, path);
                     if (saved) {
-                        if (diff == 0) fprintf(log, " (SOLID!)");
-                        else fprintf(log, " (diff=%lu)", diff);
+                        fprintf(log, " [%s diffRgb=%lu A=%u..%u]", ist.tag, ist.diffRgb, ist.minA, ist.maxA);
                     }
                     fprintf(log, "\n");
                 }
 
-                // Pass 1: prioritaskan DXT L=1
                 std::vector<std::string> dxtRes(localFourcc.size(), "-");
                 for (size_t i = 0; i < localFourcc.size() && savedDxt < 100; ++i) {
                     auto& e = localFourcc[i];
                     if (e.levels == 1 && e.desc.Width >= 16 && e.desc.Height >= 16) {
                         char fmtStr[16], path[140], err[64];
-                        DWORD diff = 0;
+                        ImgStats ist{};
                         FormatToStr((DWORD)e.desc.Format, fmtStr, sizeof(fmtStr));
-                        snprintf(path, sizeof(path), "mattext_dump\\v4_dxt_%03zu_%s_%ux%u_L%lu.bmp",
+                        snprintf(path, sizeof(path), "mattext_dump\\v5_dxt_%03zu_%s_%ux%u_L%lu.bmp",
                             i, fmtStr, e.desc.Width, e.desc.Height, e.levels);
-                        if (SaveTexAnyBmp(dev, e.tex, e.desc, path, &diff, err, sizeof(err))) {
+                        if (SaveTexAnyBmp(dev, e.tex, e.desc, path, &ist, err, sizeof(err))) {
                             char buf[180];
-                            snprintf(buf, sizeof(buf), "%s (%s)", path, diff == 0 ? "SOLID!" : "ok");
+                            snprintf(buf, sizeof(buf), "%s [%s diffRgb=%lu]", path, ist.tag, ist.diffRgb);
                             dxtRes[i] = buf;
                             savedDxt++;
                         } else {
@@ -801,20 +1110,19 @@ static HRESULT WINAPI Hook_EndScene(IDirect3DDevice9* dev) {
                         }
                     }
                 }
-                // Pass 2: DXT mipmapped <= 512x512
                 for (size_t i = 0; i < localFourcc.size() && savedDxt < 150; ++i) {
                     if (dxtRes[i] != "-") continue;
                     auto& e = localFourcc[i];
                     if (e.levels > 1 && e.desc.Width >= 16 && e.desc.Height >= 16 &&
                         e.desc.Width <= 512 && e.desc.Height <= 512) {
                         char fmtStr[16], path[140], err[64];
-                        DWORD diff = 0;
+                        ImgStats ist{};
                         FormatToStr((DWORD)e.desc.Format, fmtStr, sizeof(fmtStr));
-                        snprintf(path, sizeof(path), "mattext_dump\\v4_dxt_%03zu_%s_%ux%u_L%lu.bmp",
+                        snprintf(path, sizeof(path), "mattext_dump\\v5_dxt_%03zu_%s_%ux%u_L%lu.bmp",
                             i, fmtStr, e.desc.Width, e.desc.Height, e.levels);
-                        if (SaveTexAnyBmp(dev, e.tex, e.desc, path, &diff, err, sizeof(err))) {
+                        if (SaveTexAnyBmp(dev, e.tex, e.desc, path, &ist, err, sizeof(err))) {
                             char buf[180];
-                            snprintf(buf, sizeof(buf), "%s (%s)", path, diff == 0 ? "SOLID!" : "ok");
+                            snprintf(buf, sizeof(buf), "%s [%s diffRgb=%lu]", path, ist.tag, ist.diffRgb);
                             dxtRes[i] = buf;
                             savedDxt++;
                         } else {
@@ -827,12 +1135,14 @@ static HRESULT WINAPI Hook_EndScene(IDirect3DDevice9* dev) {
                     localFourcc.size(), savedDxt);
                 for (size_t i = 0; i < localFourcc.size(); ++i) {
                     auto& e = localFourcc[i];
-                    char fmtStr[16], maskStr[24];
+                    char fmtStr[16], maskStr[24], dirStr[24];
                     FormatToStr((DWORD)e.desc.Format, fmtStr, sizeof(fmtStr));
                     MaskToStr(e.hiMask, maskStr, sizeof(maskStr));
-                    fprintf(log, "[D %03zu] %s ptr=0x%08lX st=%lu calls=%lu %ux%u L=%lu fmt=%s u=0x%lX p=%lu PS=%d VS=%d -> %s\n",
-                        i, maskStr, (unsigned long)e.ptr, e.stage, e.hitCount, e.desc.Width, e.desc.Height,
-                        e.levels, fmtStr, (unsigned long)e.desc.Usage, (unsigned long)e.desc.Pool,
+                    MaskToStr(e.directMask, dirStr, sizeof(dirStr));
+                    fprintf(log, "[D %03zu] m=%s dir=%s ptr=0x%08lX st=%lu calls=%lu %ux%u L=%lu fmt=%s u=0x%lX p=%lu PS=%d VS=%d -> %s\n",
+                        i, maskStr, dirStr, (unsigned long)e.ptr, e.stage, e.hitCount,
+                        e.desc.Width, e.desc.Height, e.levels, fmtStr,
+                        (unsigned long)e.desc.Usage, (unsigned long)e.desc.Pool,
                         e.hasPS ? 1 : 0, e.hasVS ? 1 : 0, dxtRes[i].c_str());
                 }
                 fclose(log);
@@ -845,24 +1155,36 @@ static HRESULT WINAPI Hook_EndScene(IDirect3DDevice9* dev) {
             for (auto& e : localFourcc) e.tex->Release();
 
             LONG dn = InterlockedIncrement(&g_dumpsDone);
-            StartupLog("Dump #%ld selesai [h%d]: rt=%zu(saved=%d) uncomp=%zu(saved=%d) fourcc=%zu(saved=%d) rtMatch=%ld",
-                (long)dn, hi, localRTs.size(), savedRT, localUncomp.size(), savedU,
+            StartupLog("Dump #%ld selesai [h%d]: hooks=%ld rt=%zu(saved=%d) uncomp=%zu(saved=%d) fourcc=%zu(saved=%d) rtMatch=%ld",
+                (long)dn, hi, (long)g_hookCount, localRTs.size(), savedRT, localUncomp.size(), savedU,
                 localFourcc.size(), savedDxt, (long)g_rtSetTexMatch);
             Beep(880, 120);
         } else if (InterlockedCompareExchange(&g_triggerCapture, 0, 1) == 1) {
             LONG hc = g_hookCount;
             for (LONG i = 0; i < hc; ++i) {
-                g_hooks[i].fStHits = 0;
-                g_hooks[i].fDpHits = 0;
-                g_hooks[i].fDipHits = 0;
-                g_hooks[i].fDpupHits = 0;
-                g_hooks[i].fDipupHits = 0;
+                g_hooks[i].fStHits       = 0;
+                g_hooks[i].fDirectStHits = 0;
+                g_hooks[i].fDpHits       = 0;
+                g_hooks[i].fDipHits      = 0;
+                g_hooks[i].fDpupHits     = 0;
+                g_hooks[i].fDipupHits    = 0;
+                g_hooks[i].fUpdSurfHits  = 0;
+                g_hooks[i].fUpdTexHits   = 0;
+                g_hooks[i].fStretchHits  = 0;
+                g_hooks[i].fCreateSBHits = 0;
+                g_hooks[i].fEndSBHits    = 0;
             }
             EnterCriticalSection(&g_cs);
-            for (auto& r : g_rtList) r.seenInFrameST = false;
+            for (auto& r : g_rtList) {
+                r.seenInFrameST = false;
+                r.stMask = 0;
+                r.stDirMask = 0;
+            }
             LeaveCriticalSection(&g_cs);
             g_skipFloatFmt  = 0;
             g_skipNonTex    = 0;
+            g_skipQIFail    = 0;
+            g_skipDescFail  = 0;
             g_rtSetTexMatch = 0;
             g_capturing     = true;
         }
@@ -871,13 +1193,15 @@ static HRESULT WINAPI Hook_EndScene(IDirect3DDevice9* dev) {
     return hk->origEndScene(dev);
 }
 
-static void PatchSlot(void** vtbl, int idx, void* hookFn) {
-    if (vtbl[idx] == hookFn) return;
+static bool PatchSlot(void** vtbl, int idx, void* hookFn) {
+    if (vtbl[idx] == hookFn) return true;
     DWORD oldProt = 0;
     if (VirtualProtect(&vtbl[idx], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) {
         vtbl[idx] = hookFn;
         VirtualProtect(&vtbl[idx], sizeof(void*), oldProt, &oldProt);
+        return true;
     }
+    return false;
 }
 
 static int InstallVtblHook(IDirect3DDevice9* dev, const char* tag) {
@@ -885,11 +1209,19 @@ static int InstallVtblHook(IDirect3DDevice9* dev, const char* tag) {
     void** vtbl = *(void***)dev;
     if (!IsReadablePtr(vtbl, 85 * sizeof(void*))) return -1;
 
+    EnterCriticalSection(&g_hookCs);
+
     LONG count = g_hookCount;
     for (LONG i = 0; i < count; ++i) {
-        if (g_hooks[i].vtbl == vtbl) return (int)i;
+        if (g_hooks[i].vtbl == vtbl) {
+            LeaveCriticalSection(&g_hookCs);
+            return (int)i;
+        }
     }
-    if (count >= MAX_VTBL_HOOKS) return -1;
+    if (count >= MAX_VTBL_HOOKS) {
+        LeaveCriticalSection(&g_hookCs);
+        return -1;
+    }
 
     VtblHook& hk = g_hooks[count];
     memset(&hk, 0, sizeof(hk));
@@ -897,8 +1229,13 @@ static int InstallVtblHook(IDirect3DDevice9* dev, const char* tag) {
 
     void* origRST   = (vtbl[16] == (void*)&Hook_Reset && count > 0)                  ? (void*)g_hooks[0].origReset         : vtbl[16];
     void* origCT    = (vtbl[23] == (void*)&Hook_CreateTexture && count > 0)          ? (void*)g_hooks[0].origCreateTexture : vtbl[23];
+    void* origUS    = (vtbl[30] == (void*)&Hook_UpdateSurface && count > 0)          ? (void*)g_hooks[0].origUpdateSurface : vtbl[30];
+    void* origUT    = (vtbl[31] == (void*)&Hook_UpdateTexture && count > 0)          ? (void*)g_hooks[0].origUpdateTexture : vtbl[31];
+    void* origSTR   = (vtbl[34] == (void*)&Hook_StretchRect && count > 0)            ? (void*)g_hooks[0].origStretchRect   : vtbl[34];
     void* origRT    = (vtbl[37] == (void*)&Hook_SetRenderTarget && count > 0)        ? (void*)g_hooks[0].origSetRT         : vtbl[37];
     void* origES    = (vtbl[42] == (void*)&Hook_EndScene && count > 0)               ? (void*)g_hooks[0].origEndScene      : vtbl[42];
+    void* origCSB   = (vtbl[59] == (void*)&Hook_CreateStateBlock && count > 0)       ? (void*)g_hooks[0].origCreateSB      : vtbl[59];
+    void* origESB   = (vtbl[61] == (void*)&Hook_EndStateBlock && count > 0)          ? (void*)g_hooks[0].origEndSB         : vtbl[61];
     void* origST    = (vtbl[65] == (void*)&Hook_SetTexture && count > 0)             ? (void*)g_hooks[0].origSetTexture    : vtbl[65];
     void* origDP    = (vtbl[81] == (void*)&Hook_DrawPrimitive && count > 0)          ? (void*)g_hooks[0].origDP            : vtbl[81];
     void* origDIP   = (vtbl[82] == (void*)&Hook_DrawIndexedPrimitive && count > 0)   ? (void*)g_hooks[0].origDIP           : vtbl[82];
@@ -907,8 +1244,13 @@ static int InstallVtblHook(IDirect3DDevice9* dev, const char* tag) {
 
     hk.origReset         = (ResetFn)origRST;
     hk.origCreateTexture = (CreateTextureFn)origCT;
+    hk.origUpdateSurface = (UpdateSurfaceFn)origUS;
+    hk.origUpdateTexture = (UpdateTextureFn)origUT;
+    hk.origStretchRect   = (StretchRectFn)origSTR;
     hk.origSetRT         = (SetRenderTargetFn)origRT;
     hk.origEndScene      = (EndSceneFn)origES;
+    hk.origCreateSB      = (CreateStateBlockFn)origCSB;
+    hk.origEndSB         = (EndStateBlockFn)origESB;
     hk.origSetTexture    = (SetTextureFn)origST;
     hk.origDP            = (DrawPrimitiveFn)origDP;
     hk.origDIP           = (DrawIndexedPrimitiveFn)origDIP;
@@ -926,16 +1268,23 @@ static int InstallVtblHook(IDirect3DDevice9* dev, const char* tag) {
 
     PatchSlot(vtbl, 16, (void*)&Hook_Reset);
     PatchSlot(vtbl, 23, (void*)&Hook_CreateTexture);
+    PatchSlot(vtbl, 30, (void*)&Hook_UpdateSurface);
+    PatchSlot(vtbl, 31, (void*)&Hook_UpdateTexture);
+    PatchSlot(vtbl, 34, (void*)&Hook_StretchRect);
     PatchSlot(vtbl, 37, (void*)&Hook_SetRenderTarget);
-    PatchSlot(vtbl, 65, (void*)&Hook_SetTexture);
+    PatchSlot(vtbl, 59, (void*)&Hook_CreateStateBlock);
+    PatchSlot(vtbl, 61, (void*)&Hook_EndStateBlock);
+    bool stOk = PatchSlot(vtbl, 65, (void*)&Hook_SetTexture);
     PatchSlot(vtbl, 81, (void*)&Hook_DrawPrimitive);
     PatchSlot(vtbl, 82, (void*)&Hook_DrawIndexedPrimitive);
     PatchSlot(vtbl, 83, (void*)&Hook_DrawPrimitiveUP);
     PatchSlot(vtbl, 84, (void*)&Hook_DrawIndexedPrimitiveUP);
     PatchSlot(vtbl, 42, (void*)&Hook_EndScene);
 
-    StartupLog("Patched [h%ld] (%s) dev=0x%08lX vtbl=0x%08lX | CT=%s RT=%s ES=%s ST=%s DIP=%s",
-        (long)count, tag, (unsigned long)(uintptr_t)dev, (unsigned long)(uintptr_t)vtbl,
+    LeaveCriticalSection(&g_hookCs);
+
+    StartupLog("Patched [h%ld] (%s) dev=0x%08lX vtbl=0x%08lX stOk=%d | CT=%s RT=%s ES=%s ST=%s DIP=%s",
+        (long)count, tag, (unsigned long)(uintptr_t)dev, (unsigned long)(uintptr_t)vtbl, stOk ? 1 : 0,
         hk.ctMod, hk.rtMod, hk.esMod, hk.stMod, hk.dipMod);
     return (int)count;
 }
@@ -943,6 +1292,8 @@ static int InstallVtblHook(IDirect3DDevice9* dev, const char* tag) {
 static DWORD WINAPI InitThread(LPVOID) {
     InitializeCriticalSection(&g_cs);
     InitializeCriticalSection(&g_logCs);
+    InitializeCriticalSection(&g_hookCs);
+    g_tlsStDepth = TlsAlloc();
     g_csReady = true;
 
     CreateDirectoryA("mattext_dump", nullptr);
@@ -950,7 +1301,7 @@ static DWORD WINAPI InitThread(LPVOID) {
 
     char cwd[MAX_PATH]{};
     GetCurrentDirectoryA(MAX_PATH, cwd);
-    StartupLog("=== mattext_diag v2.4 loaded === cwd=%s", cwd);
+    StartupLog("=== mattext_diag v2.5 loaded === cwd=%s tls=%lu", cwd, (unsigned long)g_tlsStDepth);
 
     IDirect3DDevice9* dev = nullptr;
     for (int i = 0; i < 600; ++i) {
@@ -995,17 +1346,19 @@ static DWORD WINAPI InitThread(LPVOID) {
         bool f11 = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
 
         if (f11 && !prevF11) {
-            LONG nm = (g_stripMode + 1) % 4;
+            LONG nm = (g_stripMode + 1) % 5;
             InterlockedExchange(&g_stripMode, nm);
             StartupLog("F11 stripMode -> %ld", (long)nm);
             if (nm == 0) {
                 Beep(1200, 80);
             } else if (nm == 1) {
-                Beep(500, 120);
+                Beep(450, 120);
             } else if (nm == 2) {
-                Beep(700, 80); Sleep(60); Beep(700, 80);
+                Beep(650, 70); Sleep(50); Beep(650, 70);
+            } else if (nm == 3) {
+                Beep(850, 60); Sleep(45); Beep(850, 60); Sleep(45); Beep(850, 60);
             } else {
-                Beep(950, 80); Sleep(50); Beep(950, 80); Sleep(50); Beep(950, 80);
+                Beep(1050, 50); Sleep(35); Beep(1050, 50); Sleep(35); Beep(1050, 50); Sleep(35); Beep(1050, 50);
             }
         }
 
