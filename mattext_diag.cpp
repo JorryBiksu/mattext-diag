@@ -896,7 +896,7 @@ static void InstallRealSetTextureDetour(void* fn) {
     uint8_t* p = (uint8_t*)fn;
     g_detourTargetAddr = fn;
 
-    if (_stricmp(owner, "d3d9.dll") != 0) {
+   if (lstrcmpiA(owner, "d3d9.dll") != 0) {
         snprintf(g_detourStatus, sizeof(g_detourStatus), "skip(owner=%s)", owner);
         StartupLog("Detour d3d9::SetTexture dilewati: owner=%s addr=0x%08lX", owner, (unsigned long)(uintptr_t)fn);
         return;
@@ -1503,8 +1503,8 @@ static HRESULT WINAPI Hook_EndScene(IDirect3DDevice9* dev) {
             GetLocalTime(&st);
 
             FILE* log = fopen("mattext_dump\\log.txt", "w");
-            int savedRT = 0, savedU = 0, savedDxt = 0;
-
+            int savedRT = 0, savedU = 0, savedDxt = 0, dipMatchedRTs = 0;
+            
             if (log) {
                 fprintf(log, "=== DIAG v2.6 (%02u:%02u:%02u) ===\n", st.wHour, st.wMinute, st.wSecond);
                 fprintf(log, "activeHook=h%d activeDev=0x%08lX curr 0xC97C28=0x%08lX bb=%ldx%ld stripMode=%ld\n",
@@ -1568,7 +1568,6 @@ static HRESULT WINAPI Hook_EndScene(IDirect3DDevice9* dev) {
                 }
 
                 fprintf(log, "\n--- Draw-time GetTexture details for Tracked RTs ---\n");
-                int dipMatchedRTs = 0;
                 for (size_t i = 0; i < localRTs.size(); ++i) {
                     auto& r = localRTs[i];
                     if (!r.seenInDIP) continue;
@@ -1793,7 +1792,7 @@ static int InstallVtblHook(IDirect3DDevice9* dev, const char* tag) {
     GetOwnerModule(origST,  hk.stMod,  sizeof(hk.stMod));
     GetOwnerModule(origDIP, hk.dipMod, sizeof(hk.dipMod));
 
-    bool isD3d9Real = (_stricmp(hk.stMod, "d3d9.dll") == 0);
+    bool isD3d9Real = (lstrcmpiA(hk.stMod, "d3d9.dll") == 0);
     if (isD3d9Real && g_d3d9DevPtr == 0) {
         g_d3d9DevPtr   = (uintptr_t)dev;
         g_d3d9OrigVtbl = (uintptr_t)vtbl;
