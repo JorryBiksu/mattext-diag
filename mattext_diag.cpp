@@ -138,6 +138,8 @@ struct HookSlot {
     FnDIP              origDIP;
     FnDPUP             origDPUP;
     FnDIPUP            origDIPUP;
+    void* ourPR;
+    void* ourES;
 };
 
 struct SbVtblSlot {
@@ -444,8 +446,7 @@ static int g_dx128x16Dumped = 0;
 static int g_dxtCount = 0;
 
 // Forward declarations for thunk comparison
-static FnPresent  g_tPR[MAX_HOOKS];
-static FnEndScene g_tES[MAX_HOOKS];
+
 
 // ============================================================================
 // Utility & Logging
@@ -1974,8 +1975,8 @@ static void FinalizeDump(IDirect3DDevice9* dev, const char* trigger) {
         HookSlot& hk = g_hooks[i];
         void* s42 = SafeReadSlot(hk.vtbl, 42);
         void* s17 = SafeReadSlot(hk.vtbl, 17);
-        int v42ok = (s42 == (void*)g_tES[i]) ? 1 : 0;
-        int v17ok = (s17 == (void*)g_tPR[i]) ? 1 : 0;
+        int v42ok = (s42 == g_hooks[i].ourES) ? 1 : 0;
+        int v17ok = (s17 == g_hooks[i].ourPR) ? 1 : 0;
         char v42m[32] = "?", v17m[32] = "?";
         if (!v42ok && s42) FormatOwnerMod(s42, v42m, sizeof(v42m));
         if (!v17ok && s17) FormatOwnerMod(s17, v17m, sizeof(v17m));
@@ -2398,6 +2399,8 @@ static int InstallVtblHook(IDirect3DDevice9* dev, const char* reason) {
     hk.origDIP   = (FnDIP)oDIP;
     hk.origDPUP  = (FnDPUP)oDPUP;
     hk.origDIPUP = (FnDIPUP)oDIPUP;
+    hk.ourPR = (void*)g_tPR[idx];
+    hk.ourES = (void*)g_tES[idx];
 
     if (lstrcmpiA(hk.stMod, "d3d9.dll") == 0) {
         if (!g_d3d9Dev) {
@@ -2448,8 +2451,8 @@ static void LogHeartbeat(const char* label) {
     for (int i = 0; i < g_hookCount; i++) {
         void* s42 = SafeReadSlot(g_hooks[i].vtbl, 42);
         void* s17 = SafeReadSlot(g_hooks[i].vtbl, 17);
-        int ok42 = (s42 == (void*)g_tES[i]) ? 1 : 0;
-        int ok17 = (s17 == (void*)g_tPR[i]) ? 1 : 0;
+        int ok42 = (s42 == g_hooks[i].ourES) ? 1 : 0;
+        int ok17 = (s17 == g_hooks[i].ourPR) ? 1 : 0;
         char m42[32] = "OK", m17[32] = "OK";
         if (!ok42 && s42) FormatOwnerMod(s42, m42, sizeof(m42));
         if (!ok17 && s17) FormatOwnerMod(s17, m17, sizeof(m17));
