@@ -1,0 +1,33 @@
+name: Build mattext_diag.asi (x86)
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile mattext_diag.asi (x86)
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "MSVC x86 tidak ditemukan di runner" }
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars32.bat"
+          @"
+          @echo off
+          call "$vcvars" || exit /b 1
+          cl /LD /O2 /EHsc /MT mattext_diag.cpp /Fe:mattext_diag.asi /link user32.lib || exit /b 1
+          "@ | Set-Content -Path build.bat -Encoding ASCII
+          cmd /c build.bat
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload mattext_diag.asi
+        uses: actions/upload-artifact@v4
+        with:
+          name: mattext_diag-asi
+          path: mattext_diag.asi
