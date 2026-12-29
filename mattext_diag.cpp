@@ -4,6 +4,7 @@
 #include <d3d9.h>
 #include <cstdio>
 #include <cstdint>
+#include <cstdarg>
 #include <cstring>
 #include <vector>
 #include <algorithm>
@@ -25,9 +26,13 @@ static SetTextureFn           g_origSetTexture    = nullptr;
 static DrawIndexedPrimitiveFn g_origDIP           = nullptr;
 
 static CRITICAL_SECTION g_cs;
-static volatile bool    g_csReady   = false;
-static bool             g_capturing = false;
-static DWORD            g_devPtr    = 0;
+static CRITICAL_SECTION g_logCs;
+static volatile bool    g_csReady        = false;
+static volatile LONG    g_triggerCapture = 0;
+static volatile LONG    g_endSceneHits   = 0;
+static volatile LONG    g_dumpsDone      = 0;
+static bool             g_capturing      = false;
+static DWORD            g_devPtr         = 0;
 
 struct CreateRec {
     uintptr_t ptr;
@@ -69,6 +74,25 @@ static DWORD g_dipCalls     = 0;
 static DWORD g_skipFloatFmt = 0;
 static DWORD g_skipFourCC   = 0;
 static DWORD g_skipNonTex   = 0;
+
+static void StartupLog(const char* fmt, ...) {
+    if (!g_csReady) return;
+    EnterCriticalSection(&g_logCs);
+    CreateDirectoryA("mattext_dump", nullptr);
+    FILE* f = fopen("mattext_dump\\startup.txt", "a");
+    if (f) {
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+        fprintf(f, "[%02u:%02u:%02u.%03u] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+        va_list ap;
+        va_start(ap, fmt);
+        vfprintf(f, fmt, ap);
+        va_end(ap);
+        fprintf(f, "\n");
+        fclose(f);
+    }
+    LeaveCriticalSection(&g_logCs);
+}
 
 static void GetOwnerModule(void* addr, char* out, size_t outSize) {
     HMODULE mod = nullptr;
@@ -250,6 +274,11 @@ static HRESULT WINAPI Hook_SetTexture(IDirect3DDevice9* dev, DWORD stage, IDirec
 }
 
 static HRESULT WINAPI Hook_EndScene(IDirect3DDevice9* dev) {
+    LONG hits = InterlockedIncrement(&g_endSceneHits);
+    if (hits == 1) {
+        StartupLog("First EndScene hit! dev=0x%08lX", (unsigned long)(uintptr_t)dev);
+    }
+
     if (g_capturing) {
         g_capturing = false;
         CreateDirectoryA("mattext_dump", nullptr);
@@ -268,10 +297,14 @@ static HRESULT WINAPI Hook_EndScene(IDirect3DDevice9* dev) {
         g_uncomp.clear();
         LeaveCriticalSection(&g_cs);
 
+        SYSTEMTIME st{};
+        GetLocalTime(&st);
+
         FILE* log = fopen("mattext_dump\\log.txt", "w");
         if (log) {
-            fprintf(log, "=== DIAG v2 ===\n");
-            fprintf(log, "dev=0x%08lX (curr 0xC97C28=0x%08lX)\n", (unsigned long)g_devPtr, (unsigned long)*(DWORD*)0xC97C28);
+            fprintf(log, "=== DIAG v2.1 (%02u:%02u:%02u) ===\n", st.wHour, st.wMinute, st.wSecond);
+            fprintf(log, "dev=0x%08lX (curr 0xC97C28=0x%08lX) endSceneHits=%ld\n",
+                (unsigned long)g_devPtr, (unsigned long)*(DWORD*)0xC97C28, (long)hits);
             fprintf(log, "owner CreateTexture : %s\n", modCT);
             fprintf(log, "owner SetRT         : %s\n", modRT);
             fprintf(log, "owner EndScene      : %s\n", modES);
@@ -290,7 +323,7 @@ static HRESULT WINAPI Hook_EndScene(IDirect3DDevice9* dev) {
                      (e.levels == 1 && e.desc.Width >= 32 && e.desc.Height >= 32));
                 char bmpName[128] = "-";
                 if (shouldSave && savedCount < 40) {
-                    snprintf(bmpName, sizeof(bmpName), "mattext_dump\\tex_%02zu_%ux%u_f%lu_u%lX.bmp",
+                    snprintf(bmpName, sizeof(bmpName), "mattext_dump\\v2_%02zu_%ux%u_f%lu_u%lX.bmp",
                         i, e.desc.Width, e.desc.Height, (unsigned long)e.desc.Format, (unsigned long)e.desc.Usage);
                     if (SaveTexBmp32(dev, e.tex, e.desc, bmpName)) {
                         e.saved = true;
@@ -325,8 +358,10 @@ static HRESULT WINAPI Hook_EndScene(IDirect3DDevice9* dev) {
         } else {
             for (auto& e : localTex) e.tex->Release();
         }
+        LONG dn = InterlockedIncrement(&g_dumpsDone);
+        StartupLog("Dump #%ld selesai: uncomp=%zu rt=%zu ct=%zu", (long)dn, localTex.size(), localRT.size(), localCT.size());
         Beep(880, 120);
-    } else if (GetAsyncKeyState(VK_F9) & 1) {
+    } else if (InterlockedCompareExchange(&g_triggerCapture, 0, 1) == 1) {
         g_setTexCalls  = 0;
         g_dipCalls     = 0;
         g_skipFloatFmt = 0;
@@ -348,7 +383,15 @@ static void PatchSlot(void** vtbl, int idx, void* hookFn, void** origOut) {
 
 static DWORD WINAPI InitThread(LPVOID) {
     InitializeCriticalSection(&g_cs);
+    InitializeCriticalSection(&g_logCs);
     g_csReady = true;
+
+    CreateDirectoryA("mattext_dump", nullptr);
+    DeleteFileA("mattext_dump\\startup.txt");
+
+    char cwd[MAX_PATH]{};
+    GetCurrentDirectoryA(MAX_PATH, cwd);
+    StartupLog("=== mattext_diag v2.1 loaded === cwd=%s", cwd);
 
     IDirect3DDevice9* dev = nullptr;
     for (int i = 0; i < 600; ++i) {
@@ -356,19 +399,67 @@ static DWORD WINAPI InitThread(LPVOID) {
         if (dev) break;
         Sleep(100);
     }
-    if (!dev) return 0;
+    if (!dev) {
+        StartupLog("GAGAL: 0xC97C28 tetap NULL setelah 60 detik");
+        return 0;
+    }
 
     Sleep(3000);
     dev = *(IDirect3DDevice9**)0xC97C28;
-    if (!dev) return 0;
+    if (!dev) {
+        StartupLog("GAGAL: 0xC97C28 menjadi NULL setelah Sleep(3000)");
+        return 0;
+    }
     g_devPtr = (DWORD)(uintptr_t)dev;
 
     void** vtbl = *(void***)dev;
+    char modCT[128], modRT[128], modES[128], modST[128], modDIP[128];
+    GetOwnerModule(vtbl[23], modCT, sizeof(modCT));
+    GetOwnerModule(vtbl[37], modRT, sizeof(modRT));
+    GetOwnerModule(vtbl[42], modES, sizeof(modES));
+    GetOwnerModule(vtbl[65], modST, sizeof(modST));
+    GetOwnerModule(vtbl[82], modDIP, sizeof(modDIP));
+    StartupLog("Patched dev=0x%08lX vtbl=0x%08lX | CT=%s RT=%s ES=%s ST=%s DIP=%s",
+        (unsigned long)g_devPtr, (unsigned long)(uintptr_t)vtbl, modCT, modRT, modES, modST, modDIP);
+
     PatchSlot(vtbl, 23, (void*)&Hook_CreateTexture,        (void**)&g_origCreateTexture);
     PatchSlot(vtbl, 37, (void*)&Hook_SetRenderTarget,      (void**)&g_origSetRT);
     PatchSlot(vtbl, 65, (void*)&Hook_SetTexture,           (void**)&g_origSetTexture);
     PatchSlot(vtbl, 82, (void*)&Hook_DrawIndexedPrimitive, (void**)&g_origDIP);
     PatchSlot(vtbl, 42, (void*)&Hook_EndScene,             (void**)&g_origEndScene);
+
+    // Watchdog hotkey (F9 atau F11) - tidak bergantung pada flag LSB "& 1"
+    bool prevDown = false;
+    while (true) {
+        bool down = ((GetAsyncKeyState(VK_F9) & 0x8000) != 0) ||
+                    ((GetAsyncKeyState(VK_F11) & 0x8000) != 0);
+        if (down && !prevDown) {
+            LONG hitsBefore  = g_endSceneHits;
+            LONG dumpsBefore = g_dumpsDone;
+            DWORD currDev    = *(DWORD*)0xC97C28;
+            InterlockedExchange(&g_triggerCapture, 1);
+            StartupLog("Hotkey terdeteksi! hits=%ld currDev=0x%08lX", (long)hitsBefore, (unsigned long)currDev);
+
+            Sleep(700);
+            if (g_endSceneHits == hitsBefore) {
+                char modNow[128] = "null";
+                if (currDev) {
+                    void** curVtbl = *(void***)currDev;
+                    GetOwnerModule(curVtbl[42], modNow, sizeof(modNow));
+                }
+                StartupLog("PERINGATAN: EndScene hook TIDAK terpanggil setelah hotkey! currDev=0x%08lX vtbl[42]_owner=%s",
+                    (unsigned long)currDev, modNow);
+                Beep(300, 250);
+            } else if (g_dumpsDone == dumpsBefore) {
+                Sleep(400);
+                if (g_dumpsDone == dumpsBefore) {
+                    StartupLog("PERINGATAN: EndScene jalan (+%ld) tapi dump belum selesai", (long)(g_endSceneHits - hitsBefore));
+                }
+            }
+        }
+        prevDown = down;
+        Sleep(40);
+    }
     return 0;
 }
 
