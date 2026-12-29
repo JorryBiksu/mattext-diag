@@ -3,92 +3,243 @@
 #include <windows.h>
 #include <d3d9.h>
 #include <cstdio>
+#include <cstdint>
+#include <cstring>
 #include <vector>
 #include <algorithm>
 
-typedef HRESULT(WINAPI* SetTextureFn)(IDirect3DDevice9*, DWORD, IDirect3DBaseTexture9*);
+typedef HRESULT(WINAPI* CreateTextureFn)(
+    IDirect3DDevice9*, UINT, UINT, UINT, DWORD, D3DFORMAT, D3DPOOL, IDirect3DTexture9**, HANDLE*);
+typedef HRESULT(WINAPI* SetRenderTargetFn)(
+    IDirect3DDevice9*, DWORD, IDirect3DSurface9*);
 typedef HRESULT(WINAPI* EndSceneFn)(IDirect3DDevice9*);
+typedef HRESULT(WINAPI* SetTextureFn)(
+    IDirect3DDevice9*, DWORD, IDirect3DBaseTexture9*);
+typedef HRESULT(WINAPI* DrawIndexedPrimitiveFn)(
+    IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
 
-static SetTextureFn g_origSetTexture = nullptr;
-static EndSceneFn   g_origEndScene   = nullptr;
-static bool         g_capturing      = false;
+static CreateTextureFn        g_origCreateTexture = nullptr;
+static SetRenderTargetFn      g_origSetRT         = nullptr;
+static EndSceneFn             g_origEndScene      = nullptr;
+static SetTextureFn           g_origSetTexture    = nullptr;
+static DrawIndexedPrimitiveFn g_origDIP           = nullptr;
 
-struct Entry {
-    IDirect3DTexture9* tex;
-    D3DSURFACE_DESC    desc;
-    bool               hasPS;
+static CRITICAL_SECTION g_cs;
+static volatile bool    g_csReady   = false;
+static bool             g_capturing = false;
+static DWORD            g_devPtr    = 0;
+
+struct CreateRec {
+    uintptr_t ptr;
+    UINT      w, h, levels;
+    DWORD     usage;
+    DWORD     fmt;
+    DWORD     pool;
+    HRESULT   hr;
+    DWORD     tick;
 };
-static std::vector<Entry> g_entries;
 
-static void SaveBmp32(IDirect3DDevice9* dev, IDirect3DTexture9* tex, const D3DSURFACE_DESC& desc, const char* path) {
-    if (desc.Format != D3DFMT_A8R8G8B8 && desc.Format != D3DFMT_X8R8G8B8) return;
-    if (desc.MultiSampleType != D3DMULTISAMPLE_NONE) return;
+struct RtRec {
+    uintptr_t surfPtr;
+    uintptr_t texPtr;
+    UINT      w, h;
+    DWORD     usage;
+    DWORD     fmt;
+    DWORD     pool;
+    DWORD     idx;
+};
 
-    IDirect3DSurface9* src = nullptr;
-    if (FAILED(tex->GetSurfaceLevel(0, &src)) || !src) return;
+struct TexRec {
+    IDirect3DTexture9* tex;
+    uintptr_t          ptr;
+    D3DSURFACE_DESC    desc;
+    DWORD              levels;
+    DWORD              stage;
+    bool               hasPS;
+    bool               hasVS;
+    bool               saved;
+};
 
-    IDirect3DSurface9* sys = nullptr;
-    if (FAILED(dev->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &sys, nullptr)) || !sys) {
-        src->Release();
-        return;
-    }
+static std::vector<CreateRec> g_creates;
+static std::vector<RtRec>     g_rts;
+static std::vector<TexRec>    g_uncomp;
 
-    if (SUCCEEDED(dev->GetRenderTargetData(src, sys))) {
-        D3DLOCKED_RECT lr{};
-        if (SUCCEEDED(sys->LockRect(&lr, nullptr, D3DLOCK_READONLY))) {
-            FILE* f = fopen(path, "wb");
-            if (f) {
-                DWORD rowBytes = desc.Width * 4;
-                DWORD imgBytes = rowBytes * desc.Height;
+static DWORD g_setTexCalls  = 0;
+static DWORD g_dipCalls     = 0;
+static DWORD g_skipFloatFmt = 0;
+static DWORD g_skipFourCC   = 0;
+static DWORD g_skipNonTex   = 0;
 
-                BITMAPFILEHEADER bfh{};
-                bfh.bfType = 0x4D42;
-                bfh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
-                bfh.bfSize = bfh.bfOffBits + imgBytes;
-
-                BITMAPINFOHEADER bih{};
-                bih.biSize = sizeof(BITMAPINFOHEADER);
-                bih.biWidth = (LONG)desc.Width;
-                bih.biHeight = -(LONG)desc.Height; // top-down
-                bih.biPlanes = 1;
-                bih.biBitCount = 32;
-                bih.biCompression = BI_RGB;
-                bih.biSizeImage = imgBytes;
-
-                fwrite(&bfh, sizeof(bfh), 1, f);
-                fwrite(&bih, sizeof(bih), 1, f);
-                const BYTE* p = (const BYTE*)lr.pBits;
-                for (UINT y = 0; y < desc.Height; ++y) {
-                    fwrite(p + y * lr.Pitch, 1, rowBytes, f);
-                }
-                fclose(f);
-            }
-            sys->UnlockRect();
+static void GetOwnerModule(void* addr, char* out, size_t outSize) {
+    HMODULE mod = nullptr;
+    if (addr && GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            (LPCSTR)addr, &mod) && mod) {
+        char full[MAX_PATH]{};
+        if (GetModuleFileNameA(mod, full, MAX_PATH) > 0) {
+            const char* slash = strrchr(full, '\\');
+            snprintf(out, outSize, "%s", slash ? (slash + 1) : full);
+            return;
         }
     }
+    snprintf(out, outSize, "unknown(0x%08lX)", (unsigned long)(uintptr_t)addr);
+}
 
-    sys->Release();
-    src->Release();
+static bool IsFloatOrDepthFmt(DWORD fmt) {
+    if (fmt >= 111 && fmt <= 116) return true; // R16F..A32B32G32R32F
+    if (fmt >= 70 && fmt <= 84) return true;   // Depth/Stencil formats
+    return false;
+}
+
+static void WriteBmp32(const char* path, const BYTE* src, INT pitch, UINT w, UINT h) {
+    if (!src || pitch <= 0 || w == 0 || h == 0) return;
+    FILE* f = fopen(path, "wb");
+    if (!f) return;
+
+    DWORD rowBytes = w * 4;
+    DWORD imgBytes = rowBytes * h;
+
+    BITMAPFILEHEADER bfh{};
+    bfh.bfType = 0x4D42;
+    bfh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    bfh.bfSize = bfh.bfOffBits + imgBytes;
+
+    BITMAPINFOHEADER bih{};
+    bih.biSize = sizeof(BITMAPINFOHEADER);
+    bih.biWidth = (LONG)w;
+    bih.biHeight = -(LONG)h;
+    bih.biPlanes = 1;
+    bih.biBitCount = 32;
+    bih.biCompression = BI_RGB;
+    bih.biSizeImage = imgBytes;
+
+    fwrite(&bfh, sizeof(bfh), 1, f);
+    fwrite(&bih, sizeof(bih), 1, f);
+    for (UINT y = 0; y < h; ++y) {
+        fwrite(src + y * pitch, 1, rowBytes, f);
+    }
+    fclose(f);
+}
+
+static bool SaveTexBmp32(IDirect3DDevice9* dev, IDirect3DTexture9* tex, const D3DSURFACE_DESC& desc, const char* path) {
+    if (desc.Format != D3DFMT_A8R8G8B8 && desc.Format != D3DFMT_X8R8G8B8) return false;
+    if (desc.MultiSampleType != D3DMULTISAMPLE_NONE) return false;
+
+    if (desc.Pool == D3DPOOL_DEFAULT && (desc.Usage & D3DUSAGE_RENDERTARGET)) {
+        IDirect3DSurface9* src = nullptr;
+        if (FAILED(tex->GetSurfaceLevel(0, &src)) || !src) return false;
+        IDirect3DSurface9* sys = nullptr;
+        if (FAILED(dev->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &sys, nullptr)) || !sys) {
+            src->Release();
+            return false;
+        }
+        bool ok = false;
+        if (SUCCEEDED(dev->GetRenderTargetData(src, sys))) {
+            D3DLOCKED_RECT lr{};
+            if (SUCCEEDED(sys->LockRect(&lr, nullptr, D3DLOCK_READONLY))) {
+                WriteBmp32(path, (const BYTE*)lr.pBits, lr.Pitch, desc.Width, desc.Height);
+                sys->UnlockRect();
+                ok = true;
+            }
+        }
+        sys->Release();
+        src->Release();
+        return ok;
+    }
+
+    if (desc.Pool == D3DPOOL_MANAGED || desc.Pool == D3DPOOL_SYSTEMMEM || (desc.Usage & D3DUSAGE_DYNAMIC)) {
+        D3DLOCKED_RECT lr{};
+        if (SUCCEEDED(tex->LockRect(0, &lr, nullptr, D3DLOCK_READONLY))) {
+            WriteBmp32(path, (const BYTE*)lr.pBits, lr.Pitch, desc.Width, desc.Height);
+            tex->UnlockRect(0);
+            return true;
+        }
+    }
+    return false;
+}
+
+static HRESULT WINAPI Hook_CreateTexture(
+    IDirect3DDevice9* dev, UINT w, UINT h, UINT levels, DWORD usage,
+    D3DFORMAT fmt, D3DPOOL pool, IDirect3DTexture9** ppTex, HANDLE* pShared) {
+    HRESULT hr = g_origCreateTexture(dev, w, h, levels, usage, fmt, pool, ppTex, pShared);
+    if (g_csReady && !IsFloatOrDepthFmt((DWORD)fmt) && (DWORD)fmt <= 200) {
+        if ((usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DYNAMIC)) || pool == D3DPOOL_DEFAULT || levels == 1) {
+            EnterCriticalSection(&g_cs);
+            if (g_creates.size() < 512) {
+                uintptr_t p = (SUCCEEDED(hr) && ppTex && *ppTex) ? (uintptr_t)(*ppTex) : 0;
+                g_creates.push_back({ p, w, h, levels, usage, (DWORD)fmt, (DWORD)pool, hr, GetTickCount() });
+            }
+            LeaveCriticalSection(&g_cs);
+        }
+    }
+    return hr;
+}
+
+static HRESULT WINAPI Hook_SetRenderTarget(IDirect3DDevice9* dev, DWORD idx, IDirect3DSurface9* pRT) {
+    if (g_csReady && pRT) {
+        D3DSURFACE_DESC desc{};
+        if (SUCCEEDED(pRT->GetDesc(&desc)) && !IsFloatOrDepthFmt((DWORD)desc.Format) && (DWORD)desc.Format <= 200) {
+            if (desc.Width <= 1024 && desc.Height <= 1024) {
+                IDirect3DTexture9* owner = nullptr;
+                uintptr_t texPtr = 0;
+                if (SUCCEEDED(pRT->GetContainer(__uuidof(IDirect3DTexture9), (void**)&owner)) && owner) {
+                    texPtr = (uintptr_t)owner;
+                    owner->Release();
+                }
+                uintptr_t surfPtr = (uintptr_t)pRT;
+                EnterCriticalSection(&g_cs);
+                bool exists = false;
+                for (const auto& r : g_rts) {
+                    if (r.surfPtr == surfPtr) { exists = true; break; }
+                }
+                if (!exists && g_rts.size() < 128) {
+                    g_rts.push_back({ surfPtr, texPtr, desc.Width, desc.Height, desc.Usage, (DWORD)desc.Format, (DWORD)desc.Pool, idx });
+                }
+                LeaveCriticalSection(&g_cs);
+            }
+        }
+    }
+    return g_origSetRT(dev, idx, pRT);
+}
+
+static HRESULT WINAPI Hook_DrawIndexedPrimitive(
+    IDirect3DDevice9* dev, D3DPRIMITIVETYPE pt, INT baseV, UINT minV, UINT numV, UINT startI, UINT primCount) {
+    if (g_capturing) g_dipCalls++;
+    return g_origDIP(dev, pt, baseV, minV, numV, startI, primCount);
 }
 
 static HRESULT WINAPI Hook_SetTexture(IDirect3DDevice9* dev, DWORD stage, IDirect3DBaseTexture9* pTex) {
-    if (g_capturing && stage == 0 && pTex && g_entries.size() < 64) {
-        if (pTex->GetType() == D3DRTYPE_TEXTURE) {
+    if (g_capturing && pTex) {
+        g_setTexCalls++;
+        if (pTex->GetType() != D3DRTYPE_TEXTURE) {
+            g_skipNonTex++;
+        } else {
             IDirect3DTexture9* tex = nullptr;
             if (SUCCEEDED(pTex->QueryInterface(__uuidof(IDirect3DTexture9), (void**)&tex)) && tex) {
-                auto it = std::find_if(g_entries.begin(), g_entries.end(),
-                    [tex](const Entry& e) { return e.tex == tex; });
-                if (it == g_entries.end()) {
-                    D3DSURFACE_DESC desc{};
-                    if (SUCCEEDED(tex->GetLevelDesc(0, &desc)) &&
-                        (desc.Usage & D3DUSAGE_RENDERTARGET) &&
-                        desc.Width <= 512 && desc.Height <= 512) {
-                        IDirect3DPixelShader9* ps = nullptr;
-                        dev->GetPixelShader(&ps);
-                        bool hasPS = (ps != nullptr);
-                        if (ps) ps->Release();
-                        g_entries.push_back({ tex, desc, hasPS });
-                        tex = nullptr;
+                D3DSURFACE_DESC desc{};
+                if (SUCCEEDED(tex->GetLevelDesc(0, &desc))) {
+                    DWORD fmt = (DWORD)desc.Format;
+                    if (IsFloatOrDepthFmt(fmt)) {
+                        g_skipFloatFmt++;
+                    } else if (fmt > 200) {
+                        g_skipFourCC++;
+                    } else {
+                        EnterCriticalSection(&g_cs);
+                        auto it = std::find_if(g_uncomp.begin(), g_uncomp.end(),
+                            [tex](const TexRec& e) { return e.ptr == (uintptr_t)tex; });
+                        if (it == g_uncomp.end() && g_uncomp.size() < 150) {
+                            IDirect3DPixelShader9* ps = nullptr;
+                            IDirect3DVertexShader9* vs = nullptr;
+                            dev->GetPixelShader(&ps);
+                            dev->GetVertexShader(&vs);
+                            bool hasPS = (ps != nullptr);
+                            bool hasVS = (vs != nullptr);
+                            if (ps) ps->Release();
+                            if (vs) vs->Release();
+                            g_uncomp.push_back({ tex, (uintptr_t)tex, desc, tex->GetLevelCount(), stage, hasPS, hasVS, false });
+                            tex = nullptr;
+                        }
+                        LeaveCriticalSection(&g_cs);
                     }
                 }
                 if (tex) tex->Release();
@@ -102,32 +253,103 @@ static HRESULT WINAPI Hook_EndScene(IDirect3DDevice9* dev) {
     if (g_capturing) {
         g_capturing = false;
         CreateDirectoryA("mattext_dump", nullptr);
+
+        char modCT[128], modRT[128], modES[128], modST[128], modDIP[128];
+        GetOwnerModule((void*)g_origCreateTexture, modCT, sizeof(modCT));
+        GetOwnerModule((void*)g_origSetRT, modRT, sizeof(modRT));
+        GetOwnerModule((void*)g_origEndScene, modES, sizeof(modES));
+        GetOwnerModule((void*)g_origSetTexture, modST, sizeof(modST));
+        GetOwnerModule((void*)g_origDIP, modDIP, sizeof(modDIP));
+
+        EnterCriticalSection(&g_cs);
+        std::vector<TexRec>    localTex = std::move(g_uncomp);
+        std::vector<CreateRec> localCT  = g_creates;
+        std::vector<RtRec>     localRT  = g_rts;
+        g_uncomp.clear();
+        LeaveCriticalSection(&g_cs);
+
         FILE* log = fopen("mattext_dump\\log.txt", "w");
-        for (size_t i = 0; i < g_entries.size(); ++i) {
-            auto& e = g_entries[i];
-            char path[128];
-            snprintf(path, sizeof(path), "mattext_dump\\tex_%02zu_%ux%u.bmp", i, e.desc.Width, e.desc.Height);
-            if (log) {
-                fprintf(log, "[%02zu] %ux%u fmt=%u usage=0x%lX pool=%u hasPS=%d -> %s\n",
-                    i, e.desc.Width, e.desc.Height, (unsigned)e.desc.Format,
-                    (unsigned long)e.desc.Usage, (unsigned)e.desc.Pool, e.hasPS ? 1 : 0, path);
-            }
-            SaveBmp32(dev, e.tex, e.desc, path);
-            e.tex->Release();
-        }
         if (log) {
-            fprintf(log, "Total render-target <=512x512: %zu\n", g_entries.size());
+            fprintf(log, "=== DIAG v2 ===\n");
+            fprintf(log, "dev=0x%08lX (curr 0xC97C28=0x%08lX)\n", (unsigned long)g_devPtr, (unsigned long)*(DWORD*)0xC97C28);
+            fprintf(log, "owner CreateTexture : %s\n", modCT);
+            fprintf(log, "owner SetRT         : %s\n", modRT);
+            fprintf(log, "owner EndScene      : %s\n", modES);
+            fprintf(log, "owner SetTexture    : %s\n", modST);
+            fprintf(log, "owner DrawIndexedP  : %s\n", modDIP);
+            fprintf(log, "frame SetTexture=%lu DIP=%lu skipFloat=%lu skipFourCC=%lu skipNonTex=%lu\n\n",
+                g_setTexCalls, g_dipCalls, g_skipFloatFmt, g_skipFourCC, g_skipNonTex);
+
+            fprintf(log, "--- Uncompressed textures bound this frame (%zu) ---\n", localTex.size());
+            int savedCount = 0;
+            for (size_t i = 0; i < localTex.size(); ++i) {
+                auto& e = localTex[i];
+                bool shouldSave = (e.desc.Format == D3DFMT_A8R8G8B8 || e.desc.Format == D3DFMT_X8R8G8B8) &&
+                    ((e.desc.Usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DYNAMIC)) ||
+                     e.desc.Pool == D3DPOOL_DEFAULT ||
+                     (e.levels == 1 && e.desc.Width >= 32 && e.desc.Height >= 32));
+                char bmpName[128] = "-";
+                if (shouldSave && savedCount < 40) {
+                    snprintf(bmpName, sizeof(bmpName), "mattext_dump\\tex_%02zu_%ux%u_f%lu_u%lX.bmp",
+                        i, e.desc.Width, e.desc.Height, (unsigned long)e.desc.Format, (unsigned long)e.desc.Usage);
+                    if (SaveTexBmp32(dev, e.tex, e.desc, bmpName)) {
+                        e.saved = true;
+                        savedCount++;
+                    } else {
+                        snprintf(bmpName, sizeof(bmpName), "SAVE_FAIL");
+                    }
+                }
+                fprintf(log, "[%02zu] ptr=0x%08lX st=%lu %ux%u lvl=%lu fmt=%lu usage=0x%lX pool=%lu PS=%d VS=%d -> %s\n",
+                    i, (unsigned long)e.ptr, e.stage, e.desc.Width, e.desc.Height,
+                    e.levels, (unsigned long)e.desc.Format, (unsigned long)e.desc.Usage,
+                    (unsigned long)e.desc.Pool, e.hasPS ? 1 : 0, e.hasVS ? 1 : 0, bmpName);
+                e.tex->Release();
+            }
+
+            fprintf(log, "\n--- SetRenderTarget non-float <=1024 seen (%zu) ---\n", localRT.size());
+            for (size_t i = 0; i < localRT.size(); ++i) {
+                const auto& r = localRT[i];
+                fprintf(log, "[RT %02zu] idx=%lu surf=0x%08lX tex=0x%08lX %ux%u fmt=%lu usage=0x%lX pool=%lu\n",
+                    i, r.idx, (unsigned long)r.surfPtr, (unsigned long)r.texPtr,
+                    r.w, r.h, (unsigned long)r.fmt, (unsigned long)r.usage, (unsigned long)r.pool);
+            }
+
+            fprintf(log, "\n--- CreateTexture non-float RT/Dyn/Default/lvl1 seen (%zu) ---\n", localCT.size());
+            for (size_t i = 0; i < localCT.size(); ++i) {
+                const auto& c = localCT[i];
+                fprintf(log, "[CT %02zu] t=%lu hr=0x%08lX ptr=0x%08lX %ux%u lvl=%u fmt=%lu usage=0x%lX pool=%lu\n",
+                    i, c.tick, (unsigned long)c.hr, (unsigned long)c.ptr,
+                    c.w, c.h, c.levels, (unsigned long)c.fmt, (unsigned long)c.usage, (unsigned long)c.pool);
+            }
             fclose(log);
+        } else {
+            for (auto& e : localTex) e.tex->Release();
         }
-        g_entries.clear();
-        Beep(800, 120);
+        Beep(880, 120);
     } else if (GetAsyncKeyState(VK_F9) & 1) {
-        g_capturing = true;
+        g_setTexCalls  = 0;
+        g_dipCalls     = 0;
+        g_skipFloatFmt = 0;
+        g_skipFourCC   = 0;
+        g_skipNonTex   = 0;
+        g_capturing    = true;
     }
     return g_origEndScene(dev);
 }
 
+static void PatchSlot(void** vtbl, int idx, void* hookFn, void** origOut) {
+    DWORD oldProt = 0;
+    if (VirtualProtect(&vtbl[idx], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) {
+        *origOut = vtbl[idx];
+        vtbl[idx] = hookFn;
+        VirtualProtect(&vtbl[idx], sizeof(void*), oldProt, &oldProt);
+    }
+}
+
 static DWORD WINAPI InitThread(LPVOID) {
+    InitializeCriticalSection(&g_cs);
+    g_csReady = true;
+
     IDirect3DDevice9* dev = nullptr;
     for (int i = 0; i < 600; ++i) {
         dev = *(IDirect3DDevice9**)0xC97C28;
@@ -136,22 +358,17 @@ static DWORD WINAPI InitThread(LPVOID) {
     }
     if (!dev) return 0;
 
-    Sleep(3000); // tunggu proxy/shader selesai pasang hook
+    Sleep(3000);
     dev = *(IDirect3DDevice9**)0xC97C28;
     if (!dev) return 0;
+    g_devPtr = (DWORD)(uintptr_t)dev;
 
     void** vtbl = *(void***)dev;
-    DWORD oldProt = 0;
-    if (VirtualProtect(&vtbl[42], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) {
-        g_origEndScene = (EndSceneFn)vtbl[42];
-        vtbl[42] = (void*)&Hook_EndScene;
-        VirtualProtect(&vtbl[42], sizeof(void*), oldProt, &oldProt);
-    }
-    if (VirtualProtect(&vtbl[65], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) {
-        g_origSetTexture = (SetTextureFn)vtbl[65];
-        vtbl[65] = (void*)&Hook_SetTexture;
-        VirtualProtect(&vtbl[65], sizeof(void*), oldProt, &oldProt);
-    }
+    PatchSlot(vtbl, 23, (void*)&Hook_CreateTexture,        (void**)&g_origCreateTexture);
+    PatchSlot(vtbl, 37, (void*)&Hook_SetRenderTarget,      (void**)&g_origSetRT);
+    PatchSlot(vtbl, 65, (void*)&Hook_SetTexture,           (void**)&g_origSetTexture);
+    PatchSlot(vtbl, 82, (void*)&Hook_DrawIndexedPrimitive, (void**)&g_origDIP);
+    PatchSlot(vtbl, 42, (void*)&Hook_EndScene,             (void**)&g_origEndScene);
     return 0;
 }
 
