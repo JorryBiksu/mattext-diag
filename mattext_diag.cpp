@@ -250,7 +250,7 @@ struct SbRingEntry {
     bool targetHit;
 };
 
-struct DrawState {
+struct DiagDrawState {
     DWORD rsAlphaBlend, rsSrcBlend, rsDestBlend;
     DWORD rsAlphaTest, rsAlphaRef, rsAlphaFunc;
     DWORD rsZEnable, rsZWrite, rsCull, rsLighting, rsFog, rsTexFactor;
@@ -285,7 +285,7 @@ struct DipEvent {
     uintptr_t caller;
     uintptr_t stack[MAX_STACK];
     int stackLen;
-    DrawState ds;
+    DiagDrawState ds;
 };
 
 struct WatchEvent {
@@ -300,7 +300,7 @@ struct WatchEvent {
     UINT numVerts;
     uintptr_t stack[MAX_STACK];
     int stackLen;
-    DrawState ds;
+    DiagDrawState ds;
 };
 
 struct UncompEntry {
@@ -957,7 +957,7 @@ static bool DumpOnce(IDirect3DTexture9* tex, const TexMeta& meta, const char* pa
 // ============================================================================
 // Snapshot RenderState & TSS
 // ============================================================================
-static void CaptureDrawState(IDirect3DDevice9* dev, DrawState& ds) {
+static void CaptureDrawState(IDirect3DDevice9* dev, DiagDrawState& ds) {
     memset(&ds, 0, sizeof(ds));
     ScopedTls guard(g_tlsInDump);
 
@@ -1594,7 +1594,7 @@ static void InspectDrawCall(
     }
 
     bool capturedState = false;
-    DrawState ds;
+    DiagDrawState ds;
     memset(&ds, 0, sizeof(ds));
 
     for (DWORD st = 0; st < 2; st++) {
@@ -1848,7 +1848,7 @@ static void ResetDumpFrame() {
     }
 }
 
-static void WriteDrawStateLine(FILE* log, const DrawState& ds) {
+static void WriteDrawStateLine(FILE* log, const DiagDrawState& ds) {
     char f0[16] = "-", f1[16] = "-", rtF[16] = "-";
     if (ds.texMeta[0].valid) FormatFmt(ds.texMeta[0].fmt, f0, sizeof(f0));
     if (ds.texMeta[1].valid) FormatFmt(ds.texMeta[1].fmt, f1, sizeof(f1));
