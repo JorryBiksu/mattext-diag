@@ -1,33 +1,28 @@
-name: Build mattext_diag.asi (x86)
+name: Build mattext_fix.asi
 
 on:
-  workflow_dispatch:
   push:
+    branches: [ "main" ]
+  workflow_dispatch:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
+
     steps:
-      - name: Checkout repository
+      - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Compile mattext_diag.asi (x86)
-        shell: pwsh
+      - name: Install MinGW-w64 (32-bit x86)
         run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          if (-not $vsPath) { throw "MSVC x86 tidak ditemukan di runner" }
-          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars32.bat"
-          @"
-          @echo off
-          call "$vcvars" || exit /b 1
-          cl /LD /O2 /EHsc /MT mattext_diag.cpp /Fe:mattext_diag.asi /link user32.lib || exit /b 1
-          "@ | Set-Content -Path build.bat -Encoding ASCII
-          cmd /c build.bat
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          sudo apt-get update
+          sudo apt-get install -y g++-mingw-w64-i686
 
-      - name: Upload mattext_diag.asi
+      - name: Compile mattext_fix.cpp ke mattext_fix.asi
+        run: i686-w64-mingw32-g++ -std=c++11 -shared -O2 -static -o mattext_fix.asi mattext_fix.cpp -ldxguid -Wl,--kill-at
+
+      - name: Upload mattext_fix.asi
         uses: actions/upload-artifact@v4
         with:
-          name: mattext_diag-asi
-          path: mattext_diag.asi
+          name: mattext_fix-asi
+          path: mattext_fix.asi
