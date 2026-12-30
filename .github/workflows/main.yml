@@ -1,28 +1,60 @@
-name: Build mattext_fix.asi
+name: Build 00_mattext_bypass.asi
 
 on:
   push:
-    branches: [ "main" ]
+    branches:
+      - main
+      - master
+    paths:
+      - "**.cpp"
+      - ".github/workflows/build-asi.yml"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
-  build:
+  build-x86-asi:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout repo
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install MinGW-w64 (32-bit x86)
+      - name: Install MinGW-w64 (x86 / Win32)
         run: |
           sudo apt-get update
           sudo apt-get install -y g++-mingw-w64-i686
 
-      - name: Compile mattext_fix.cpp ke mattext_fix.asi
-        run: i686-w64-mingw32-g++ -std=c++11 -shared -O2 -static -o 00_mattext_bypass.asi 00_mattext_bypass.cpp -ldxguid -Wl,--kill-at
+      - name: Locate source file & compile ASI
+        shell: bash
+        run: |
+          if [ -f "00_mattext_bypass_3.cpp" ]; then
+            SRC="00_mattext_bypass_3.cpp"
+          elif [ -f "00_mattext_bypass.cpp" ]; then
+            SRC="00_mattext_bypass.cpp"
+          else
+            SRC=$(ls -1 00_mattext_bypass*.cpp 2>/dev/null | sort -V | tail -n 1 || true)
+          fi
 
-      - name: Upload mattext_fix.asi
+          if [ -z "$SRC" ]; then
+            echo "Error: File source 00_mattext_bypass*.cpp tidak ditemukan di root repository."
+            ls -la
+            exit 1
+          fi
+
+          echo "Compiling $SRC -> 00_mattext_bypass.asi"
+          i686-w64-mingw32-g++ -std=c++11 -shared -O2 -static \
+            -o 00_mattext_bypass.asi "$SRC" \
+            -ldxguid -luser32 -Wl,--kill-at
+
+          ls -lh 00_mattext_bypass.asi
+          file 00_mattext_bypass.asi || true
+
+      - name: Upload ASI Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mattext_fix-asi
-          path: mattext_fix.asi
+          name: 00_mattext_bypass-asi
+          path: 00_mattext_bypass.asi
+          if-no-files-found: error
+          retention-days: 30
