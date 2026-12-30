@@ -19,7 +19,7 @@ jobs:
           sudo apt-get install -y g++-mingw-w64-i686
 
       - name: Compile mattext_fix.cpp ke mattext_fix.asi
-        run: i686-w64-mingw32-g++ -std=c++11 -shared -O2 -static -o mattext_fix.asi mattext_fix.cpp -ldxguid -Wl,--kill-at
+        run: i686-w64-mingw32-g++ -std=c++11 -shared -O2 -static -o 00_mattext_bypass.asi 00_mattext_bypass.cpp -ldxguid -Wl,--kill-at
 
       - name: Upload mattext_fix.asi
         uses: actions/upload-artifact@v4
