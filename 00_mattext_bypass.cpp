@@ -103,6 +103,7 @@ struct Config {
     int maxReadbackLogs      = 60;
     int maxNormalDumps       = 6;
     int maxRgbZeroDumps      = 6;
+    int paintTest            = 0;   // 1=fill every candidate RT with magenta after baking
 };
 
 struct TexMeta {
@@ -342,6 +343,7 @@ static void LoadConfig() {
     g_cfg.maxReadbackLogs      = GetPrivateProfileIntA("Config", "MaxReadbackLogs", 60, g_iniPath.c_str());
     g_cfg.maxNormalDumps       = GetPrivateProfileIntA("Config", "MaxNormalDumps", 6, g_iniPath.c_str());
     g_cfg.maxRgbZeroDumps      = GetPrivateProfileIntA("Config", "MaxRgbZeroDumps", 6, g_iniPath.c_str());
+    g_cfg.paintTest            = GetPrivateProfileIntA("Config", "PaintTest", 0, g_iniPath.c_str());
 }
 
 static bool SafeReadPtr(uintptr_t addr, void** outVal) {
@@ -404,6 +406,89 @@ static bool IsCalledFromSamp(void* retAddr) {
         if (a >= g_sampBase && a < g_sampEnd) return true;
     }
     return false;
+}
+
+// ============================================================================
+// v6: lifetime tag stored ON the D3D resource (SetPrivateData + IUnknown).
+// D3D9 releases it when the texture is really destroyed, so it survives pointer
+// reuse and (if wrappers forward private data) wrapper/pointer mismatches.
+// ============================================================================
+static const GUID kTagGuid =
+    { 0x7a1c3e52, 0x9b0d, 0x4f6a, { 0x8e, 0x21, 0x5c, 0x44, 0x1a, 0x90, 0xd3, 0x17 } };
+static std::atomic<uint32_t> g_liveTags{0};
+static std::atomic<uint32_t> g_tagSerial{0};
+static std::atomic<uint32_t> g_tagDead{0};
+static std::atomic<uint32_t> g_tagBinds{0};
+static std::atomic<uint32_t> g_tagDraws{0};
+static std::atomic<uint32_t> g_tagOnly{0};
+
+struct RtTag final : public IUnknown {
+    std::atomic<ULONG>    refs{1};
+    std::atomic<uint32_t> bakes{0}, binds{0}, draws{0};
+    uintptr_t tex     = 0;
+    uint32_t  serial  = 0;
+    UINT      w       = 0, h = 0;
+    DWORD     born    = 0;
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** out) override {
+        if (out) *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG left = --refs;
+        if (left != 0) return left;
+
+        EnterCriticalSection(&g_stateCs);
+        auto it = g_trackedTexs.find(tex);
+        if (it != g_trackedTexs.end() && !it->second.fromCopy) {
+            g_trackedTexs.erase(it);
+            g_trackedCount.store(static_cast<uint32_t>(g_trackedTexs.size()), std::memory_order_relaxed);
+        }
+        LeaveCriticalSection(&g_stateCs);
+
+        --g_liveTags;
+        ++g_tagDead;
+        LogFmt("RT_DEAD #%u tex=0x%08X %ux%u age=%lums bakes=%u binds=%u draws=%u",
+               serial, static_cast<unsigned>(tex), w, h,
+               static_cast<unsigned long>(GetTickCount() - born),
+               bakes.load(), binds.load(), draws.load());
+        delete this;
+        return 0;
+    }
+};
+
+// Returns an AddRef'ed tag (caller must Release) or nullptr.
+static RtTag* GetRtTag(IDirect3DBaseTexture9* tex) {
+    if (!tex || g_liveTags.load(std::memory_order_relaxed) == 0) return nullptr;
+    IUnknown* unk = nullptr;
+    DWORD size = sizeof(unk);
+    if (FAILED(tex->GetPrivateData(kTagGuid, &unk, &size)) || !unk) return nullptr;
+    return static_cast<RtTag*>(unk);
+}
+
+static void TagRenderTarget(IDirect3DTexture9* tex, UINT w, UINT h) {
+    if (RtTag* old = GetRtTag(tex)) {
+        ++old->bakes;
+        old->Release();
+        return;
+    }
+    RtTag* tag  = new RtTag();
+    tag->tex    = reinterpret_cast<uintptr_t>(tex);
+    tag->serial = ++g_tagSerial;
+    tag->w      = w;
+    tag->h      = h;
+    tag->born   = GetTickCount();
+    tag->bakes  = 1;
+    if (SUCCEEDED(tex->SetPrivateData(kTagGuid, static_cast<IUnknown*>(tag),
+                                      sizeof(IUnknown*), D3DSPD_IUNKNOWN))) {
+        ++g_liveTags;
+        LogFmt("RT_TAG #%u tex=0x%08X %ux%u", tag->serial, static_cast<unsigned>(tag->tex), w, h);
+        tag->Release();   // the resource now holds the only reference
+    } else {
+        LogFmt("RT_TAG FAILED tex=0x%08X", static_cast<unsigned>(tag->tex));
+        delete tag;
+    }
 }
 
 static bool IsPowerOfTwo(UINT v) {
@@ -930,6 +1015,20 @@ static HRESULT ExecutePatchedDraw(IDirect3DDevice9* self, DrawKind kind, const c
 
             uintptr_t ptr = reinterpret_cast<uintptr_t>(baseTex);
             uintptr_t shPtr = g_shadowTex[stage].load(std::memory_order_relaxed);
+
+            if (RtTag* tag = GetRtTag(baseTex)) {
+                ++g_tagDraws;
+                if (tag->draws++ == 0) {
+                    UINT rtW = 0, rtH = 0;
+                    D3DFORMAT rtFmt = D3DFMT_UNKNOWN;
+                    GetCurrentRTInfo(self, rtW, rtH, rtFmt);
+                    LogFmt("TAG_DRAW[%s] #%u stage=%u boundPtr=0x%08X bakedPtr=0x%08X rt=%ux%u",
+                           drawTag, tag->serial, stage, static_cast<unsigned>(ptr),
+                           static_cast<unsigned>(tag->tex), rtW, rtH);
+                }
+                if (ptr != tag->tex) ++g_tagOnly;
+                tag->Release();
+            }
             if (shPtr != 0 && shPtr != ptr &&
                 g_mismatchLogs.load(std::memory_order_relaxed) < g_cfg.maxMismatchLogs) {
                 uint64_t key = (static_cast<uint64_t>(shPtr) << 4) | static_cast<uint64_t>(stage & 0xF);
@@ -1418,6 +1517,17 @@ static HRESULT HookSetTex_Impl(IDirect3DDevice9* self, DWORD stage,
     }
 
     uintptr_t ptr = reinterpret_cast<uintptr_t>(pTex);
+
+    if (RtTag* tag = GetRtTag(pTex)) {
+        ++g_tagBinds;
+        if (tag->binds++ == 0) {
+            LogFmt("TAG_BIND #%u caller=%s stage=%u boundPtr=0x%08X bakedPtr=0x%08X",
+                   tag->serial, FormatOwnerOffset(callerAddr).c_str(), stage,
+                   static_cast<unsigned>(ptr), static_cast<unsigned>(tag->tex));
+        }
+        tag->Release();
+    }
+
     bool hasTracked = (g_trackedCount.load(std::memory_order_relaxed) > 0);
     TexMeta meta{};
     bool found = false;
@@ -1571,6 +1681,23 @@ static HRESULT HookSetRT_Impl(IDirect3DDevice9* self, DWORD rtIndex,
         }
     }
 
+    if (g_cfg.paintTest && prevRT != 0 && prevDraws > 0) {
+        IDirect3DSurface9* surf = nullptr;
+        if (SUCCEEDED(self->GetRenderTarget(0, &surf)) && surf) {
+            IDirect3DTexture9* owner = nullptr;
+            if (SUCCEEDED(surf->GetContainer(IID_IDirect3DTexture9,
+                                             reinterpret_cast<void**>(&owner))) && owner) {
+                if (reinterpret_cast<uintptr_t>(owner) == prevRT) {
+                    HRESULT fill = self->ColorFill(surf, nullptr, D3DCOLOR_ARGB(255, 255, 0, 255));
+                    LogFmt("PAINT tex=0x%08X hr=0x%08X",
+                           static_cast<unsigned>(prevRT), static_cast<unsigned>(fill));
+                }
+                owner->Release();
+            }
+            surf->Release();
+        }
+    }
+
     // 2. Execute original SetRenderTarget
     HRESULT hr = origFn(self, rtIndex, pRenderTarget);
 
@@ -1642,6 +1769,7 @@ static HRESULT HookSetRT_Impl(IDirect3DDevice9* self, DWORD rtIndex,
                                        static_cast<unsigned>(sd.Pool),
                                        fromSamp ? 1 : 0);
                             }
+                            TagRenderTarget(tex, sd.Width, sd.Height);
                             tex->Release();
                         }
                     }
@@ -1858,7 +1986,7 @@ static DWORD WINAPI WatcherThread(LPVOID) {
     LoadConfig();
 
     g_logFile = std::fopen(g_logPath.c_str(), "a");
-    LogFmt("INIT v5 Enabled=%d Mode=%d OffscreenPatch=%d PS3IgnoreVertexColor=%d "
+    LogFmt("INIT v6 Enabled=%d Mode=%d OffscreenPatch=%d PS3IgnoreVertexColor=%d "
            "EnableDumps=%d UseStackTrace=%d LogUntrackedRT=%d LogNonRtOddAspect=%d",
            g_cfg.enabled, g_cfg.mode, g_cfg.offscreenPatch, g_cfg.ps3IgnoreVertexColor,
            g_cfg.enableDumps, g_cfg.useStackTrace, g_cfg.logUntrackedRT, g_cfg.logNonRtOddAspect);
@@ -1904,6 +2032,9 @@ static DWORD WINAPI WatcherThread(LPVOID) {
                    g_totalDIP.load(std::memory_order_relaxed),
                    g_totalDPUP.load(std::memory_order_relaxed),
                    g_totalDIPUP.load(std::memory_order_relaxed));
+            LogFmt("STATS_TAG live=%u dead=%u binds=%u draws=%u ptrMismatch=%u paintTest=%d",
+                   g_liveTags.load(), g_tagDead.load(), g_tagBinds.load(),
+                   g_tagDraws.load(), g_tagOnly.load(), g_cfg.paintTest);
         }
         Sleep(250);
     }
