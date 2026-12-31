@@ -35,6 +35,8 @@ static constexpr size_t VTBL_SETRT         = 37;
 static constexpr size_t VTBL_DRAWPRIMITIVE = 81;
 static constexpr size_t VTBL_DRAWINDEXED   = 82;
 
+static constexpr size_t MAX_HOOK_LAYERS    = 16;
+
 // Minimal ID3DBlob interface so we don't need d3dcompiler.h / d3dcompiler.lib
 struct ID3DBlob_Min : public IUnknown {
     virtual LPVOID STDMETHODCALLTYPE GetBufferPointer() = 0;
@@ -57,6 +59,8 @@ struct Config {
     int mode                 = 1;   // 0=observe, 1=FFP NULL PS (skip VS3), 2=FFP + ps_3_0 fallback
     int offscreenPatch       = 1;   // 1=patch candidate RT baking draws too
     int ps3IgnoreVertexColor = 0;   // 1=sample tex2D only if vs_3_0 doesn't output COLOR0
+    int enableDumps          = 1;   // 1=allow BMP dumps via GetRenderTargetData
+    int useStackTrace        = 1;   // 1=walk stack frames for samp.dll detection
     int maxBakedLogs         = 120;
     int maxOffscreenLogs     = 120;
     int maxWorldHitLogs      = 120;
@@ -74,6 +78,12 @@ struct TexMeta {
     bool      bakedLogged = false;
 };
 
+struct HookSlotState {
+    std::atomic<uintptr_t> origs[MAX_HOOK_LAYERS];
+    size_t                 count       = 0;
+    bool                   limitLogged = false;
+};
+
 // ============================================================================
 // Globals
 // ============================================================================
@@ -86,10 +96,14 @@ static CRITICAL_SECTION g_logCs;
 static CRITICAL_SECTION g_stateCs;
 static Config           g_cfg;
 
-static PFN_Reset g_oReset = nullptr;
-static PFN_SetRT g_oSetRT = nullptr;
-static PFN_DP    g_oDP    = nullptr;
-static PFN_DIP   g_oDIP   = nullptr;
+static HookSlotState g_resetState{};
+static HookSlotState g_setRTState{};
+static HookSlotState g_dpState{};
+static HookSlotState g_dipState{};
+
+static DWORD g_tlsInReset = TLS_OUT_OF_INDEXES;
+static DWORD g_tlsInSetRT = TLS_OUT_OF_INDEXES;
+static DWORD g_tlsInDraw  = TLS_OUT_OF_INDEXES;
 
 static uintptr_t g_sampBase = 0;
 static uintptr_t g_sampEnd  = 0;
@@ -106,15 +120,12 @@ static uintptr_t g_currentRT      = 0;
 static uint32_t  g_currentRTDraws = 0;
 static bool      g_isWorldRT      = false;
 
-static thread_local bool g_inSetRT = false;
-static thread_local bool g_inDraw  = false;
-
 static IDirect3DPixelShader9* g_fallbackPS3[4] = {};
 static bool g_ps3InitTried = false;
 
-static std::atomic<uint64_t> g_offscreenDraws{0};
-static std::atomic<uint64_t> g_worldHits{0};
-static std::atomic<uint64_t> g_staleEvicted{0};
+static std::atomic<uint32_t> g_offscreenDraws{0};
+static std::atomic<uint32_t> g_worldHits{0};
+static std::atomic<uint32_t> g_staleEvicted{0};
 
 static std::atomic<int> g_trackLogs{0};
 static std::atomic<int> g_bakedLogs{0};
@@ -125,6 +136,32 @@ static std::atomic<int> g_evictLogs{0};
 static std::atomic<uint32_t> g_dumpIdx{0};
 static std::atomic<int>      g_normalDumps{0};
 static std::atomic<int>      g_rgbZeroDumps{0};
+
+// ============================================================================
+// TLS Guard (avoids MinGW thread_local quirks in dynamically loaded ASI)
+// ============================================================================
+static inline bool TlsIsSet(DWORD slot) {
+    return (slot != TLS_OUT_OF_INDEXES) && (TlsGetValue(slot) != nullptr);
+}
+
+struct TlsFlagGuard {
+    DWORD slot;
+    bool  active;
+
+    explicit TlsFlagGuard(DWORD s) : slot(s), active(false) {
+        if (slot != TLS_OUT_OF_INDEXES && TlsGetValue(slot) == nullptr) {
+            TlsSetValue(slot, reinterpret_cast<LPVOID>(1));
+            active = true;
+        }
+    }
+    ~TlsFlagGuard() {
+        if (active) {
+            TlsSetValue(slot, nullptr);
+        }
+    }
+    TlsFlagGuard(const TlsFlagGuard&) = delete;
+    TlsFlagGuard& operator=(const TlsFlagGuard&) = delete;
+};
 
 // ============================================================================
 // Logging & Utility Helpers
@@ -186,6 +223,8 @@ static void LoadConfig() {
     g_cfg.mode                 = GetPrivateProfileIntA("Config", "Mode", 1, g_iniPath.c_str());
     g_cfg.offscreenPatch       = GetPrivateProfileIntA("Config", "OffscreenPatch", 1, g_iniPath.c_str());
     g_cfg.ps3IgnoreVertexColor = GetPrivateProfileIntA("Config", "PS3IgnoreVertexColor", 0, g_iniPath.c_str());
+    g_cfg.enableDumps          = GetPrivateProfileIntA("Config", "EnableDumps", 1, g_iniPath.c_str());
+    g_cfg.useStackTrace        = GetPrivateProfileIntA("Config", "UseStackTrace", 1, g_iniPath.c_str());
     g_cfg.maxBakedLogs         = GetPrivateProfileIntA("Config", "MaxBakedLogs", 120, g_iniPath.c_str());
     g_cfg.maxOffscreenLogs     = GetPrivateProfileIntA("Config", "MaxOffscreenLogs", 120, g_iniPath.c_str());
     g_cfg.maxWorldHitLogs      = GetPrivateProfileIntA("Config", "MaxWorldHitLogs", 120, g_iniPath.c_str());
@@ -194,28 +233,36 @@ static void LoadConfig() {
     g_cfg.maxRgbZeroDumps      = GetPrivateProfileIntA("Config", "MaxRgbZeroDumps", 6, g_iniPath.c_str());
 }
 
-static IDirect3DDevice9* SafeGetGameDevice() {
+static bool SafeReadPtr(uintptr_t addr, void** outVal) {
+    if (!addr || !outVal) return false;
 #ifdef _MSC_VER
     __try {
-        return *reinterpret_cast<IDirect3DDevice9**>(ADDR_RWD3D9_DEVICE);
+        *outVal = *reinterpret_cast<void**>(addr);
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
+        return false;
     }
 #else
     MEMORY_BASIC_INFORMATION mbi{};
-    const uintptr_t addr = ADDR_RWD3D9_DEVICE;
     if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == sizeof(mbi) &&
         mbi.State == MEM_COMMIT &&
         !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
         (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
                         PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
         uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-        if (addr + sizeof(IDirect3DDevice9*) <= regionEnd) {
-            return *reinterpret_cast<IDirect3DDevice9**>(addr);
+        if (addr + sizeof(void*) <= regionEnd) {
+            *outVal = *reinterpret_cast<void**>(addr);
+            return true;
         }
     }
-    return nullptr;
+    return false;
 #endif
+}
+
+static IDirect3DDevice9* SafeGetGameDevice() {
+    void* ptr = nullptr;
+    if (!SafeReadPtr(ADDR_RWD3D9_DEVICE, &ptr)) return nullptr;
+    return reinterpret_cast<IDirect3DDevice9*>(ptr);
 }
 
 static bool RefreshSampBounds() {
@@ -236,6 +283,8 @@ static bool IsCalledFromSamp(void* retAddr) {
     if (!RefreshSampBounds()) return false;
     uintptr_t ra = reinterpret_cast<uintptr_t>(retAddr);
     if (ra >= g_sampBase && ra < g_sampEnd) return true;
+
+    if (!g_cfg.useStackTrace) return false;
 
     void* frames[12] = {};
     USHORT count = CaptureStackBackTrace(1, 12, frames, nullptr);
@@ -414,10 +463,12 @@ static bool SaveSurfaceToBMP(const char* path, UINT w, UINT h, D3DFORMAT fmt,
 
 static void AnalyzeAndMaybeDump(IDirect3DDevice9* dev, IDirect3DSurface9* rtSurf,
                                 uintptr_t texPtr, const TexMeta& meta, uint32_t draws) {
+    if (!g_cfg.enableDumps) return;
+
     D3DSURFACE_DESC sd{};
-    if (FAILED(rtSurf->GetDesc(&sd)) || sd.MultiSampleType != D3DMULTISAMPLE_NONE) {
-        return;
-    }
+    if (FAILED(rtSurf->GetDesc(&sd)) || sd.MultiSampleType != D3DMULTISAMPLE_NONE) return;
+    if (sd.Format != D3DFMT_A8R8G8B8 && sd.Format != D3DFMT_X8R8G8B8) return;
+    if (sd.Width == 0 || sd.Height == 0 || sd.Width > 512 || sd.Height > 512) return;
 
     IDirect3DSurface9* sysSurf = nullptr;
     if (FAILED(dev->CreateOffscreenPlainSurface(
@@ -481,21 +532,22 @@ static void AnalyzeAndMaybeDump(IDirect3DDevice9* dev, IDirect3DSurface9* rtSurf
 }
 
 // ============================================================================
-// Draw Execution & Validation
+// Core Hook Implementations (per-layer origFn prevents recursion cycles)
 // ============================================================================
 static HRESULT ExecutePatchedDraw(IDirect3DDevice9* self, const char* drawTag, bool isIndexed,
                                   D3DPRIMITIVETYPE type, INT baseVert, UINT minVert,
-                                  UINT numVerts, UINT startIndexOrVert, UINT primCount) {
+                                  UINT numVerts, UINT startIndexOrVert, UINT primCount,
+                                  PFN_DP origDP, PFN_DIP origDIP) {
     auto CallOrig = [&]() -> HRESULT {
         return isIndexed
-            ? g_oDIP(self, type, baseVert, minVert, numVerts, startIndexOrVert, primCount)
-            : g_oDP(self, type, startIndexOrVert, primCount);
+            ? origDIP(self, type, baseVert, minVert, numVerts, startIndexOrVert, primCount)
+            : origDP(self, type, startIndexOrVert, primCount);
     };
 
-    if (!g_cfg.enabled || g_inDraw) {
+    if (!g_cfg.enabled || TlsIsSet(g_tlsInDraw)) {
         return CallOrig();
     }
-    g_inDraw = true;
+    TlsFlagGuard guard(g_tlsInDraw);
 
     // ------------------------------------------------------------------------
     // Case A: Offscreen baking on a candidate RT (f=21/22, samp=1, 128..512 POT)
@@ -550,7 +602,6 @@ static HRESULT ExecutePatchedDraw(IDirect3DDevice9* self, const char* drawTag, b
         if (psChanged) self->SetPixelShader(origPS);
         if (origPS) origPS->Release();
         if (origVS) origVS->Release();
-        g_inDraw = false;
         return hr;
     }
 
@@ -583,7 +634,6 @@ static HRESULT ExecutePatchedDraw(IDirect3DDevice9* self, const char* drawTag, b
                 continue;
             }
 
-            // Validate type, dimensions, format, and D3DUSAGE_RENDERTARGET
             D3DSURFACE_DESC td{};
             D3DRESOURCETYPE rtype = baseTex->GetType();
             bool valid = false;
@@ -680,20 +730,19 @@ static HRESULT ExecutePatchedDraw(IDirect3DDevice9* self, const char* drawTag, b
             if (psChanged) self->SetPixelShader(origPS);
             if (origPS) origPS->Release();
             if (origVS) origVS->Release();
-            g_inDraw = false;
             return hr;
         }
     }
 
-    HRESULT hr = CallOrig();
-    g_inDraw = false;
-    return hr;
+    return CallOrig();
 }
 
-// ============================================================================
-// D3D9 Hooks
-// ============================================================================
-static HRESULT STDMETHODCALLTYPE HookReset(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS* pp) {
+static HRESULT HookReset_Impl(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS* pp, PFN_Reset origFn) {
+    if (TlsIsSet(g_tlsInReset)) {
+        return origFn(self, pp);
+    }
+    TlsFlagGuard guard(g_tlsInReset);
+
     EnterCriticalSection(&g_stateCs);
     g_trackedTexs.clear();
     g_trackedCount.store(0);
@@ -704,7 +753,7 @@ static HRESULT STDMETHODCALLTYPE HookReset(IDirect3DDevice9* self, D3DPRESENT_PA
     g_currentRTDraws = 0;
     g_isWorldRT      = false;
 
-    HRESULT hr = g_oReset(self, pp);
+    HRESULT hr = origFn(self, pp);
     if (SUCCEEDED(hr)) {
         UpdateBackbufferInfo(self);
     }
@@ -713,12 +762,12 @@ static HRESULT STDMETHODCALLTYPE HookReset(IDirect3DDevice9* self, D3DPRESENT_PA
     return hr;
 }
 
-static HRESULT STDMETHODCALLTYPE HookSetRT(IDirect3DDevice9* self, DWORD rtIndex,
-                                           IDirect3DSurface9* pRenderTarget) {
-    if (rtIndex != 0 || g_inSetRT) {
-        return g_oSetRT(self, rtIndex, pRenderTarget);
+static HRESULT HookSetRT_Impl(IDirect3DDevice9* self, DWORD rtIndex,
+                              IDirect3DSurface9* pRenderTarget, PFN_SetRT origFn) {
+    if (rtIndex != 0 || TlsIsSet(g_tlsInSetRT)) {
+        return origFn(self, rtIndex, pRenderTarget);
     }
-    g_inSetRT = true;
+    TlsFlagGuard guard(g_tlsInSetRT);
 
     if (g_bbW == 0 || g_bbH == 0) {
         UpdateBackbufferInfo(self);
@@ -760,7 +809,7 @@ static HRESULT STDMETHODCALLTYPE HookSetRT(IDirect3DDevice9* self, DWORD rtIndex
     }
 
     // 2. Execute original SetRenderTarget
-    HRESULT hr = g_oSetRT(self, rtIndex, pRenderTarget);
+    HRESULT hr = origFn(self, rtIndex, pRenderTarget);
 
     // 3. Classify the new RT
     if (SUCCEEDED(hr)) {
@@ -799,7 +848,6 @@ static HRESULT STDMETHODCALLTYPE HookSetRT(IDirect3DDevice9* self, DWORD rtIndex
                                 newlyTracked = true;
                             } else if (it->second.w != sd.Width || it->second.h != sd.Height ||
                                        it->second.fmt != sd.Format) {
-                                // Address reused by a new RT with different metadata
                                 it->second.w           = sd.Width;
                                 it->second.h           = sd.Height;
                                 it->second.fmt         = sd.Format;
@@ -824,58 +872,123 @@ static HRESULT STDMETHODCALLTYPE HookSetRT(IDirect3DDevice9* self, DWORD rtIndex
         }
     }
 
-    g_inSetRT = false;
     return hr;
 }
 
-static HRESULT STDMETHODCALLTYPE HookDP(IDirect3DDevice9* self, D3DPRIMITIVETYPE type,
-                                        UINT startVertex, UINT primCount) {
-    return ExecutePatchedDraw(self, "DP", false, type, 0, 0, 0, startVertex, primCount);
+// ============================================================================
+// Templated Per-Layer VTable Stubs (DAG chain: orig[N] can only call stub[<N])
+// ============================================================================
+template <size_t N>
+static HRESULT STDMETHODCALLTYPE HookReset_T(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS* pp) {
+    auto origFn = reinterpret_cast<PFN_Reset>(g_resetState.origs[N].load(std::memory_order_acquire));
+    if (!origFn) return D3DERR_INVALIDCALL;
+    return HookReset_Impl(self, pp, origFn);
 }
 
-static HRESULT STDMETHODCALLTYPE HookDIP(IDirect3DDevice9* self, D3DPRIMITIVETYPE type,
-                                         INT baseVert, UINT minVert, UINT numVerts,
-                                         UINT startIndex, UINT primCount) {
-    return ExecutePatchedDraw(self, "DIP", true, type, baseVert, minVert, numVerts, startIndex, primCount);
+template <size_t N>
+static HRESULT STDMETHODCALLTYPE HookSetRT_T(IDirect3DDevice9* self, DWORD rtIndex, IDirect3DSurface9* rt) {
+    auto origFn = reinterpret_cast<PFN_SetRT>(g_setRTState.origs[N].load(std::memory_order_acquire));
+    if (!origFn) return D3DERR_INVALIDCALL;
+    return HookSetRT_Impl(self, rtIndex, rt, origFn);
 }
 
-// ============================================================================
-// Dynamic VTable Chaining & Watcher Thread
-// ============================================================================
-static void* PatchVTableSlot(void** vtbl, size_t idx, void* hookFn) {
-    void* orig = vtbl[idx];
+template <size_t N>
+static HRESULT STDMETHODCALLTYPE HookDP_T(IDirect3DDevice9* self, D3DPRIMITIVETYPE type,
+                                          UINT startVertex, UINT primCount) {
+    auto origFn = reinterpret_cast<PFN_DP>(g_dpState.origs[N].load(std::memory_order_acquire));
+    if (!origFn) return D3DERR_INVALIDCALL;
+    return ExecutePatchedDraw(self, "DP", false, type, 0, 0, 0, startVertex, primCount, origFn, nullptr);
+}
+
+template <size_t N>
+static HRESULT STDMETHODCALLTYPE HookDIP_T(IDirect3DDevice9* self, D3DPRIMITIVETYPE type,
+                                           INT baseVert, UINT minVert, UINT numVerts,
+                                           UINT startIndex, UINT primCount) {
+    auto origFn = reinterpret_cast<PFN_DIP>(g_dipState.origs[N].load(std::memory_order_acquire));
+    if (!origFn) return D3DERR_INVALIDCALL;
+    return ExecutePatchedDraw(self, "DIP", true, type, baseVert, minVert, numVerts, startIndex, primCount, nullptr, origFn);
+}
+
+#define DECL_STUB_ARRAY(arrName, fnName) \
+    static void* const arrName[MAX_HOOK_LAYERS] = { \
+        reinterpret_cast<void*>(&fnName<0>),  reinterpret_cast<void*>(&fnName<1>),  \
+        reinterpret_cast<void*>(&fnName<2>),  reinterpret_cast<void*>(&fnName<3>),  \
+        reinterpret_cast<void*>(&fnName<4>),  reinterpret_cast<void*>(&fnName<5>),  \
+        reinterpret_cast<void*>(&fnName<6>),  reinterpret_cast<void*>(&fnName<7>),  \
+        reinterpret_cast<void*>(&fnName<8>),  reinterpret_cast<void*>(&fnName<9>),  \
+        reinterpret_cast<void*>(&fnName<10>), reinterpret_cast<void*>(&fnName<11>), \
+        reinterpret_cast<void*>(&fnName<12>), reinterpret_cast<void*>(&fnName<13>), \
+        reinterpret_cast<void*>(&fnName<14>), reinterpret_cast<void*>(&fnName<15>)  \
+    };
+
+DECL_STUB_ARRAY(k_resetStubs, HookReset_T)
+DECL_STUB_ARRAY(k_setRTStubs, HookSetRT_T)
+DECL_STUB_ARRAY(k_dpStubs,    HookDP_T)
+DECL_STUB_ARRAY(k_dipStubs,   HookDIP_T)
+
+static bool PatchVTableSlot(void** vtbl, size_t idx, void* hookFn) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(&vtbl[idx], &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+
+    DWORD newProt = (mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ |
+                                    PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
+        ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
+
     DWORD oldProt = 0;
-    if (VirtualProtect(&vtbl[idx], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) {
-        vtbl[idx] = hookFn;
-        VirtualProtect(&vtbl[idx], sizeof(void*), oldProt, &oldProt);
+    if (!VirtualProtect(&vtbl[idx], sizeof(void*), newProt, &oldProt)) return false;
+    InterlockedExchangePointer(&vtbl[idx], hookFn);
+    VirtualProtect(&vtbl[idx], sizeof(void*), oldProt, &oldProt);
+    return true;
+}
+
+static void EnsureVTableHook(void** vtbl, size_t vtblIdx, const char* name,
+                             HookSlotState& state, void* const stubs[MAX_HOOK_LAYERS]) {
+    void* cur = nullptr;
+    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(&vtbl[vtblIdx]), &cur) || !cur) return;
+
+    // Already pointing to one of our stubs
+    for (size_t i = 0; i < state.count; ++i) {
+        if (cur == stubs[i]) return;
     }
-    return orig;
+
+    // Previously recorded target was restored on top; reuse its original layer safely
+    for (size_t i = 0; i < state.count; ++i) {
+        if (reinterpret_cast<uintptr_t>(cur) == state.origs[i].load(std::memory_order_relaxed)) {
+            if (PatchVTableSlot(vtbl, vtblIdx, stubs[i])) {
+                LogFmt("HOOK %s [reuse layer %u] -> o%s=%s",
+                       name, static_cast<unsigned>(i), name, FormatOwnerOffset(cur).c_str());
+            }
+            return;
+        }
+    }
+
+    if (state.count >= MAX_HOOK_LAYERS) {
+        if (!state.limitLogged) {
+            state.limitLogged = true;
+            LogFmt("HOOK %s SKIP: reached MAX_HOOK_LAYERS=%u", name, static_cast<unsigned>(MAX_HOOK_LAYERS));
+        }
+        return;
+    }
+
+    size_t idx = state.count;
+    // Publish orig BEFORE patching vtable so no thread can ever read nullptr
+    state.origs[idx].store(reinterpret_cast<uintptr_t>(cur), std::memory_order_release);
+    if (PatchVTableSlot(vtbl, vtblIdx, stubs[idx])) {
+        state.count = idx + 1;
+        LogFmt("HOOK %s [layer %u] -> o%s=%s",
+               name, static_cast<unsigned>(idx), name, FormatOwnerOffset(cur).c_str());
+    }
 }
 
 static void CheckAndRefreshHooks(IDirect3DDevice9* dev) {
-    void** vtbl = *reinterpret_cast<void***>(dev);
-    if (!vtbl) return;
+    void* vtblPtr = nullptr;
+    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(dev), &vtblPtr) || !vtblPtr) return;
+    void** vtbl = reinterpret_cast<void**>(vtblPtr);
 
-    if (vtbl[VTBL_RESET] != reinterpret_cast<void*>(&HookReset)) {
-        void* prev = PatchVTableSlot(vtbl, VTBL_RESET, reinterpret_cast<void*>(&HookReset));
-        g_oReset = reinterpret_cast<PFN_Reset>(prev);
-        LogFmt("HOOK Reset -> oReset=%s", FormatOwnerOffset(prev).c_str());
-    }
-    if (vtbl[VTBL_SETRT] != reinterpret_cast<void*>(&HookSetRT)) {
-        void* prev = PatchVTableSlot(vtbl, VTBL_SETRT, reinterpret_cast<void*>(&HookSetRT));
-        g_oSetRT = reinterpret_cast<PFN_SetRT>(prev);
-        LogFmt("HOOK SetRT -> oSetRT=%s", FormatOwnerOffset(prev).c_str());
-    }
-    if (vtbl[VTBL_DRAWPRIMITIVE] != reinterpret_cast<void*>(&HookDP)) {
-        void* prev = PatchVTableSlot(vtbl, VTBL_DRAWPRIMITIVE, reinterpret_cast<void*>(&HookDP));
-        g_oDP = reinterpret_cast<PFN_DP>(prev);
-        LogFmt("HOOK DP    -> oDP=%s", FormatOwnerOffset(prev).c_str());
-    }
-    if (vtbl[VTBL_DRAWINDEXED] != reinterpret_cast<void*>(&HookDIP)) {
-        void* prev = PatchVTableSlot(vtbl, VTBL_DRAWINDEXED, reinterpret_cast<void*>(&HookDIP));
-        g_oDIP = reinterpret_cast<PFN_DIP>(prev);
-        LogFmt("HOOK DIP   -> oDIP=%s", FormatOwnerOffset(prev).c_str());
-    }
+    EnsureVTableHook(vtbl, VTBL_RESET,         "Reset", g_resetState, k_resetStubs);
+    EnsureVTableHook(vtbl, VTBL_SETRT,         "SetRT", g_setRTState, k_setRTStubs);
+    EnsureVTableHook(vtbl, VTBL_DRAWPRIMITIVE, "DP",    g_dpState,    k_dpStubs);
+    EnsureVTableHook(vtbl, VTBL_DRAWINDEXED,   "DIP",   g_dipState,   k_dipStubs);
 }
 
 static DWORD WINAPI WatcherThread(LPVOID) {
@@ -885,9 +998,10 @@ static DWORD WINAPI WatcherThread(LPVOID) {
     LoadConfig();
 
     g_logFile = std::fopen(g_logPath.c_str(), "a");
-    LogFmt("INIT Enabled=%d Mode=%d OffscreenPatch=%d PS3IgnoreVertexColor=%d "
-           "Dumps(normal=%d,rgb0=%d)",
+    LogFmt("INIT v3 Enabled=%d Mode=%d OffscreenPatch=%d PS3IgnoreVertexColor=%d "
+           "EnableDumps=%d UseStackTrace=%d Dumps(normal=%d,rgb0=%d)",
            g_cfg.enabled, g_cfg.mode, g_cfg.offscreenPatch, g_cfg.ps3IgnoreVertexColor,
+           g_cfg.enableDumps, g_cfg.useStackTrace,
            g_cfg.maxNormalDumps, g_cfg.maxRgbZeroDumps);
 
     IDirect3DDevice9* dev = nullptr;
@@ -910,11 +1024,11 @@ static DWORD WINAPI WatcherThread(LPVOID) {
         DWORD now = GetTickCount();
         if (now - lastBeat >= 5000) {
             lastBeat = now;
-            LogFmt("STATS trackedRTs=%u offscreenDraws=%llu worldHits=%llu staleEvicted=%llu dumps=%u",
+            LogFmt("STATS trackedRTs=%u offscreenDraws=%u worldHits=%u staleEvicted=%u dumps=%u",
                    g_trackedCount.load(),
-                   static_cast<unsigned long long>(g_offscreenDraws.load()),
-                   static_cast<unsigned long long>(g_worldHits.load()),
-                   static_cast<unsigned long long>(g_staleEvicted.load()),
+                   g_offscreenDraws.load(),
+                   g_worldHits.load(),
+                   g_staleEvicted.load(),
                    g_dumpIdx.load());
         }
         Sleep(250);
@@ -928,6 +1042,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
         DisableThreadLibraryCalls(hModule);
         InitializeCriticalSection(&g_logCs);
         InitializeCriticalSection(&g_stateCs);
+        g_tlsInReset = TlsAlloc();
+        g_tlsInSetRT = TlsAlloc();
+        g_tlsInDraw  = TlsAlloc();
         HANDLE hThread = CreateThread(nullptr, 0, WatcherThread, nullptr, 0, nullptr);
         if (hThread) CloseHandle(hThread);
     } else if (reason == DLL_PROCESS_DETACH) {
