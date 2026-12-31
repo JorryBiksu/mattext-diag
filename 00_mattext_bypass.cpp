@@ -184,6 +184,7 @@ static std::atomic<uint32_t>                       g_readbackCount{0};
 static uintptr_t g_currentRT      = 0;
 static uint32_t  g_currentRTDraws = 0;
 static bool      g_isWorldRT      = false;
+static bool      g_currentRTFromSamp = false;
 
 static IDirect3DPixelShader9* g_fallbackPS3[MAX_TEX_STAGES] = {};
 static IDirect3DDevice9*      g_ps3Device    = nullptr;
@@ -491,6 +492,44 @@ static void TagRenderTarget(IDirect3DTexture9* tex, UINT w, UINT h) {
     }
 }
 
+// v7: scan the raw stack for return addresses (works without frame pointers)
+static std::atomic<int> g_stackLogs{0};
+
+static bool LooksLikeReturnAddress(uintptr_t a) {
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (a < 0x10000 || VirtualQuery(reinterpret_cast<LPCVOID>(a), &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
+        !(mbi.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) return false;
+    if (a - reinterpret_cast<uintptr_t>(mbi.BaseAddress) < 7) return false;
+    const BYTE* p = reinterpret_cast<const BYTE*>(a);
+    auto callRm = [&](int back) { return p[-back] == 0xFF && ((p[-back + 1] >> 3) & 7) == 2; };
+    return p[-5] == 0xE8 || callRm(2) || callRm(3) || callRm(6) || callRm(7);
+}
+
+static void LogStack(const char* why, uint32_t id) {
+    if (g_stackLogs.fetch_add(1, std::memory_order_relaxed) >= 40) return;
+    volatile uintptr_t anchor = 0;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(const_cast<uintptr_t*>(&anchor), &mbi, sizeof(mbi)) != sizeof(mbi)) return;
+    const uintptr_t* p   = const_cast<const uintptr_t*>(&anchor);
+    const uintptr_t* end = reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
+    std::string out;
+    int found = 0;
+    for (int i = 0; p < end && i < 2048 && found < 24; ++p, ++i) {
+        uintptr_t a = *p;
+        if (!LooksLikeReturnAddress(a)) continue;
+        HMODULE mod = nullptr;
+        if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                reinterpret_cast<LPCSTR>(a), &mod) || mod == g_selfMod) continue;
+        out += " ";
+        out += FormatOwnerOffset(reinterpret_cast<void*>(a));
+        ++found;
+    }
+    LogFmt("STACK[%s #%u]%s", why, id, out.c_str());
+}
+
 static bool IsPowerOfTwo(UINT v) {
     return v != 0 && (v & (v - 1)) == 0;
 }
@@ -509,7 +548,7 @@ static bool IsCandidateRTDescOnly(UINT w, UINT h, D3DFORMAT fmt) {
 }
 
 static bool IsCandidateRT(UINT w, UINT h, D3DFORMAT fmt, bool fromSamp) {
-    if (!fromSamp) return false;
+    (void)fromSamp;   // v7: stack detection is unreliable; keep it as info only
     return IsCandidateRTDescOnly(w, h, fmt);
 }
 
@@ -939,7 +978,7 @@ static HRESULT ExecutePatchedDraw(IDirect3DDevice9* self, DrawKind kind, const c
         const char* action = (origPS == nullptr) ? "PS=0(FFP)" : "PS=KEEP";
         bool psChanged = false;
 
-        if (g_cfg.offscreenPatch && g_cfg.mode != 0 && origPS != nullptr) {
+        if (g_cfg.offscreenPatch && g_cfg.mode != 0 && origPS != nullptr && g_currentRTFromSamp) {
             if (vsMajor >= 3) {
                 if (g_cfg.mode == 2) {
                     EnsureFallbackPS3(self);
@@ -1026,6 +1065,7 @@ static HRESULT ExecutePatchedDraw(IDirect3DDevice9* self, DrawKind kind, const c
                            drawTag, tag->serial, stage, static_cast<unsigned>(ptr),
                            static_cast<unsigned>(tag->tex), rtW, rtH);
                 }
+                if (tag->draws.load() == 1) LogStack("draw", tag->serial);
                 if (ptr != tag->tex) ++g_tagOnly;
                 tag->Release();
             }
@@ -1142,7 +1182,7 @@ static HRESULT ExecutePatchedDraw(IDirect3DDevice9* self, DrawKind kind, const c
             bool psChanged = false;
             char actionBuf[48] = {};
 
-            if (g_cfg.mode != 0 && origPS != nullptr) {
+            if (g_cfg.mode != 0 && origPS != nullptr && hitMeta.fromSamp) {
                 if (vsMajor >= 3) {
                     if (g_cfg.mode == 2) {
                         EnsureFallbackPS3(self);
@@ -1524,6 +1564,7 @@ static HRESULT HookSetTex_Impl(IDirect3DDevice9* self, DWORD stage,
             LogFmt("TAG_BIND #%u caller=%s stage=%u boundPtr=0x%08X bakedPtr=0x%08X",
                    tag->serial, FormatOwnerOffset(callerAddr).c_str(), stage,
                    static_cast<unsigned>(ptr), static_cast<unsigned>(tag->tex));
+            LogStack("bind", tag->serial);
         }
         tag->Release();
     }
@@ -1760,6 +1801,8 @@ static HRESULT HookSetRT_Impl(IDirect3DDevice9* self, DWORD rtIndex,
                             LeaveCriticalSection(&g_stateCs);
 
                             g_currentRT = texPtr;
+                            g_currentRTFromSamp = fromSamp;
+                            if (newlyTracked && g_tagSerial.load() < 6) LogStack("bake", g_tagSerial.load() + 1);
                             if (newlyTracked &&
                                 g_trackLogs.fetch_add(1, std::memory_order_relaxed) < g_cfg.maxBakedLogs) {
                                 LogFmt("RT_TRACK tex=0x%08X %ux%u(f=%u,usage=0x%X,pool=%u,samp=%d)",
@@ -1994,7 +2037,7 @@ static DWORD WINAPI WatcherThread(LPVOID) {
             g_logFile = std::fopen(g_logPath.c_str(), "a");
         }
     }
-    LogFmt("INIT v6 Enabled=%d Mode=%d OffscreenPatch=%d PS3IgnoreVertexColor=%d "
+    LogFmt("INIT v7 Enabled=%d Mode=%d OffscreenPatch=%d PS3IgnoreVertexColor=%d "
            "EnableDumps=%d UseStackTrace=%d LogUntrackedRT=%d LogNonRtOddAspect=%d",
            g_cfg.enabled, g_cfg.mode, g_cfg.offscreenPatch, g_cfg.ps3IgnoreVertexColor,
            g_cfg.enableDumps, g_cfg.useStackTrace, g_cfg.logUntrackedRT, g_cfg.logNonRtOddAspect);
