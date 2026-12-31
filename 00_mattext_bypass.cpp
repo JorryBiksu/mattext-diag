@@ -1986,14 +1986,43 @@ static DWORD WINAPI WatcherThread(LPVOID) {
     LoadConfig();
 
     g_logFile = std::fopen(g_logPath.c_str(), "a");
+    if (!g_logFile) {
+        // game folder not writable -> fall back to %TEMP%
+        char tmp[MAX_PATH] = {};
+        if (GetTempPathA(MAX_PATH, tmp)) {
+            g_logPath = std::string(tmp) + "00_mattext_bypass.log";
+            g_logFile = std::fopen(g_logPath.c_str(), "a");
+        }
+    }
     LogFmt("INIT v6 Enabled=%d Mode=%d OffscreenPatch=%d PS3IgnoreVertexColor=%d "
            "EnableDumps=%d UseStackTrace=%d LogUntrackedRT=%d LogNonRtOddAspect=%d",
            g_cfg.enabled, g_cfg.mode, g_cfg.offscreenPatch, g_cfg.ps3IgnoreVertexColor,
            g_cfg.enableDumps, g_cfg.useStackTrace, g_cfg.logUntrackedRT, g_cfg.logNonRtOddAspect);
 
+    // F9: (re)create the log file, write stats now, beep to prove the ASI is loaded
+    bool f9Was = false;
+    auto PollF9 = [&]() -> bool {
+        bool down = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+        bool pressed = down && !f9Was;
+        f9Was = down;
+        if (!pressed) return false;
+
+        EnterCriticalSection(&g_logCs);
+        if (g_logFile) std::fclose(g_logFile);
+        g_logFile = std::fopen(g_logPath.c_str(), "a");
+        bool ok = (g_logFile != nullptr);
+        LeaveCriticalSection(&g_logCs);
+
+        LogFmt("F9 log=%s device=0x%08X", g_logPath.c_str(),
+               static_cast<unsigned>(reinterpret_cast<uintptr_t>(SafeGetGameDevice())));
+        Beep(ok ? 1200 : 300, ok ? 150 : 600);   // high = written, low = cannot write
+        return true;
+    };
+
     IDirect3DDevice9* dev = nullptr;
     while ((dev = SafeGetGameDevice()) == nullptr) {
-        Sleep(100);
+        PollF9();
+        Sleep(50);
     }
 
     UpdateBackbufferInfo(dev);
@@ -2008,8 +2037,9 @@ static DWORD WINAPI WatcherThread(LPVOID) {
             CheckAndRefreshHooks(cur);
         }
 
+        bool forced = PollF9();
         DWORD now = GetTickCount();
-        if (now - lastBeat >= 5000) {
+        if (forced || now - lastBeat >= 5000) {
             lastBeat = now;
             LogFmt("STATS trackedRTs=%u offscreenDraws=%u realHits=%u copyHits=%u "
                    "setTexHits=%u mismatches=%u staleEvicted=%u readbacks=%u copies=%u "
@@ -2036,7 +2066,7 @@ static DWORD WINAPI WatcherThread(LPVOID) {
                    g_liveTags.load(), g_tagDead.load(), g_tagBinds.load(),
                    g_tagDraws.load(), g_tagOnly.load(), g_cfg.paintTest);
         }
-        Sleep(250);
+        Sleep(50);
     }
     return 0;
 }
