@@ -1138,6 +1138,7 @@ static HRESULT ExecutePatchedDraw(IDirect3DDevice9* self, DrawKind kind, const c
                                    static_cast<unsigned>(td.Usage), static_cast<unsigned>(td.Pool),
                                    dbgPS ? 1 : 0, dbgVS ? 1 : 0, vsMaj, primCount);
 
+                            LogStack("worlddraw", primCount);
                             if (dbgPS) dbgPS->Release();
                             if (dbgVS) dbgVS->Release();
                         }
@@ -2037,7 +2038,7 @@ static DWORD WINAPI WatcherThread(LPVOID) {
             g_logFile = std::fopen(g_logPath.c_str(), "a");
         }
     }
-    LogFmt("INIT v7 Enabled=%d Mode=%d OffscreenPatch=%d PS3IgnoreVertexColor=%d "
+    LogFmt("INIT v8 Enabled=%d Mode=%d OffscreenPatch=%d PS3IgnoreVertexColor=%d "
            "EnableDumps=%d UseStackTrace=%d LogUntrackedRT=%d LogNonRtOddAspect=%d",
            g_cfg.enabled, g_cfg.mode, g_cfg.offscreenPatch, g_cfg.ps3IgnoreVertexColor,
            g_cfg.enableDumps, g_cfg.useStackTrace, g_cfg.logUntrackedRT, g_cfg.logNonRtOddAspect);
