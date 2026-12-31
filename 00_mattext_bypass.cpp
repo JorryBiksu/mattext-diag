@@ -1,11 +1,23 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
+#define _CRT_SECURE_NO_WARNINGS
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
 #include <windows.h>
 #include <d3d9.h>
+
+#ifdef _MSC_VER
 #include <intrin.h>
+#pragma intrinsic(_ReturnAddress)
+#define GET_RET_ADDR() _ReturnAddress()
+#else
+#define GET_RET_ADDR() __builtin_return_address(0)
+#endif
 
 #include <atomic>
 #include <cstdarg>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -13,17 +25,15 @@
 #include <unordered_map>
 #include <vector>
 
-#pragma intrinsic(_ReturnAddress)
-
 // ============================================================================
 // Constants & D3D9 VTable indices (x86 GTA SA 1.0 US)
 // ============================================================================
 static constexpr uintptr_t ADDR_RWD3D9_DEVICE = 0xC97C28;
 
-static constexpr size_t VTBL_RESET          = 16;
-static constexpr size_t VTBL_SETRT          = 37;
-static constexpr size_t VTBL_DRAWPRIMITIVE  = 81;
-static constexpr size_t VTBL_DRAWINDEXED    = 82;
+static constexpr size_t VTBL_RESET         = 16;
+static constexpr size_t VTBL_SETRT         = 37;
+static constexpr size_t VTBL_DRAWPRIMITIVE = 81;
+static constexpr size_t VTBL_DRAWINDEXED   = 82;
 
 // Minimal ID3DBlob interface so we don't need d3dcompiler.h / d3dcompiler.lib
 struct ID3DBlob_Min : public IUnknown {
@@ -185,11 +195,27 @@ static void LoadConfig() {
 }
 
 static IDirect3DDevice9* SafeGetGameDevice() {
+#ifdef _MSC_VER
     __try {
         return *reinterpret_cast<IDirect3DDevice9**>(ADDR_RWD3D9_DEVICE);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return nullptr;
     }
+#else
+    MEMORY_BASIC_INFORMATION mbi{};
+    const uintptr_t addr = ADDR_RWD3D9_DEVICE;
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == sizeof(mbi) &&
+        mbi.State == MEM_COMMIT &&
+        !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) &&
+        (mbi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                        PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) {
+        uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (addr + sizeof(IDirect3DDevice9*) <= regionEnd) {
+            return *reinterpret_cast<IDirect3DDevice9**>(addr);
+        }
+    }
+    return nullptr;
+#endif
 }
 
 static bool RefreshSampBounds() {
@@ -338,8 +364,8 @@ static void EnsureFallbackPS3(IDirect3DDevice9* dev) {
 // ============================================================================
 static bool SaveSurfaceToBMP(const char* path, UINT w, UINT h, D3DFORMAT fmt,
                              const uint8_t* bits, int pitch) {
-    FILE* f = nullptr;
-    if (fopen_s(&f, path, "wb") != 0 || !f) return false;
+    FILE* f = std::fopen(path, "wb");
+    if (!f) return false;
 
     const uint32_t rowBytes = (w * 3u + 3u) & ~3u;
     const uint32_t imgSize  = rowBytes * h;
@@ -750,7 +776,7 @@ static HRESULT STDMETHODCALLTYPE HookSetRT(IDirect3DDevice9* self, DWORD rtIndex
                 if (g_bbW > 0 && g_bbH > 0 && sd.Width == g_bbW && sd.Height == g_bbH) {
                     g_isWorldRT = true;
                 } else {
-                    bool fromSamp = IsCalledFromSamp(_ReturnAddress());
+                    bool fromSamp = IsCalledFromSamp(GET_RET_ADDR());
                     if (IsCandidateRT(sd.Width, sd.Height, sd.Format, fromSamp)) {
                         IDirect3DTexture9* tex = nullptr;
                         if (SUCCEEDED(pRenderTarget->GetContainer(IID_IDirect3DTexture9,
@@ -858,7 +884,7 @@ static DWORD WINAPI WatcherThread(LPVOID) {
     g_logPath = g_baseDir + "00_mattext_bypass.log";
     LoadConfig();
 
-    fopen_s(&g_logFile, g_logPath.c_str(), "a");
+    g_logFile = std::fopen(g_logPath.c_str(), "a");
     LogFmt("INIT Enabled=%d Mode=%d OffscreenPatch=%d PS3IgnoreVertexColor=%d "
            "Dumps(normal=%d,rgb0=%d)",
            g_cfg.enabled, g_cfg.mode, g_cfg.offscreenPatch, g_cfg.ps3IgnoreVertexColor,
