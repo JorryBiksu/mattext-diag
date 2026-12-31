@@ -516,7 +516,7 @@ static void LogStack(const char* why, uint32_t id) {
         reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
     std::string out;
     int found = 0;
-    for (int i = 0; p < end && i < 2048 && found < 24; ++p, ++i) {
+    for (int i = 0; p < end && i < 16384 && found < 48; ++p, ++i) {
         uintptr_t a = *p;
         if (!LooksLikeReturnAddress(a)) continue;
         HMODULE mod = nullptr;
@@ -528,6 +528,50 @@ static void LogStack(const char* why, uint32_t id) {
         ++found;
     }
     LogFmt("STACK[%s #%u]%s", why, id, out.c_str());
+}
+
+// v9: list every call/jmp in gta_sa.exe .text that now leaves the exe (= hooks)
+static void DumpGameHooks() {
+    HMODULE samp = GetModuleHandleA("samp.dll");
+    HMODULE exe  = GetModuleHandleA(nullptr);
+    char path[MAX_PATH] = {};
+    if (samp) GetModuleFileNameA(samp, path, MAX_PATH);
+    LogFmt("SAMP_PATH %s base=0x%08X", samp ? path : "(not loaded)",
+           static_cast<unsigned>(reinterpret_cast<uintptr_t>(samp)));
+
+    const uintptr_t base = reinterpret_cast<uintptr_t>(exe);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    const auto* nt  = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    const uintptr_t exeEnd = base + nt->OptionalHeader.SizeOfImage;
+
+    int n = 0;
+    const uintptr_t stop = 0x857000;   // end of code, GTA SA 1.0 US
+    for (uintptr_t a = 0x401000; a < stop && n < 1500; ) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(a), &mbi, sizeof(mbi)) != sizeof(mbi)) break;
+        uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (end > stop) end = stop;
+        if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) {
+            for (uintptr_t i = a; i + 5 <= end && n < 1500; ++i) {
+                const BYTE* c = reinterpret_cast<const BYTE*>(i);
+                if (c[0] != 0xE8 && c[0] != 0xE9) continue;
+                int32_t rel = 0;
+                std::memcpy(&rel, c + 1, 4);
+                uintptr_t t = i + 5 + rel;
+                if (t >= base && t < exeEnd) continue;
+                MEMORY_BASIC_INFORMATION tm{};
+                if (t < 0x10000 || VirtualQuery(reinterpret_cast<LPCVOID>(t), &tm, sizeof(tm)) != sizeof(tm)) continue;
+                if (tm.State != MEM_COMMIT ||
+                    !(tm.Protect & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) continue;
+                LogFmt("GAMEHOOK 0x%06X %s -> %s", static_cast<unsigned>(i),
+                       c[0] == 0xE8 ? "call" : "jmp",
+                       FormatOwnerOffset(reinterpret_cast<void*>(t)).c_str());
+                ++n;
+            }
+        }
+        a = end;
+    }
+    LogFmt("GAMEHOOK total=%d", n);
 }
 
 static bool IsPowerOfTwo(UINT v) {
@@ -2038,7 +2082,7 @@ static DWORD WINAPI WatcherThread(LPVOID) {
             g_logFile = std::fopen(g_logPath.c_str(), "a");
         }
     }
-    LogFmt("INIT v8 Enabled=%d Mode=%d OffscreenPatch=%d PS3IgnoreVertexColor=%d "
+    LogFmt("INIT v9 Enabled=%d Mode=%d OffscreenPatch=%d PS3IgnoreVertexColor=%d "
            "EnableDumps=%d UseStackTrace=%d LogUntrackedRT=%d LogNonRtOddAspect=%d",
            g_cfg.enabled, g_cfg.mode, g_cfg.offscreenPatch, g_cfg.ps3IgnoreVertexColor,
            g_cfg.enableDumps, g_cfg.useStackTrace, g_cfg.logUntrackedRT, g_cfg.logNonRtOddAspect);
@@ -2059,6 +2103,7 @@ static DWORD WINAPI WatcherThread(LPVOID) {
 
         LogFmt("F9 log=%s device=0x%08X", g_logPath.c_str(),
                static_cast<unsigned>(reinterpret_cast<uintptr_t>(SafeGetGameDevice())));
+        DumpGameHooks();
         Beep(ok ? 1200 : 300, ok ? 150 : 600);   // high = written, low = cannot write
         return true;
     };
