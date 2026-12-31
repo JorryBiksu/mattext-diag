@@ -75,6 +75,18 @@ struct MiniBlobVtbl {
 };
 struct MiniBlob { MiniBlobVtbl* vtbl; };
 
+// Helper IID agar aman di MinGW-w64 tanpa perlu -ldxguid
+static REFIID GetTex9IID() {
+#ifdef _MSC_VER
+    return __uuidof(IDirect3DTexture9);
+#else
+    static const GUID kIID_IDirect3DTexture9 = {
+        0x85c31227, 0x3de5, 0x4f00, { 0x9b, 0x3a, 0xf1, 0x1a, 0xc3, 0x8c, 0x18, 0xb5 }
+    };
+    return kIID_IDirect3DTexture9;
+#endif
+}
+
 // Slot vtable IDirect3DDevice9
 static constexpr size_t VTBL_RESET = 16;
 static constexpr size_t VTBL_SETRT = 37;
@@ -156,7 +168,7 @@ static std::atomic<bool> g_bbDirty{ true };
 static std::atomic<UINT> g_bbW{ 0 };
 static std::atomic<UINT> g_bbH{ 0 };
 static std::atomic<DWORD> g_bbFmt{ 0 };
-static std::atomic<ULONGLONG> g_lastBBTryTick{ 0 };
+static std::atomic<DWORD> g_lastBBTryTick{ 0 };
 static std::atomic<int> g_logCount{ 0 };
 static std::atomic<int> g_worldHitLogs{ 0 };
 static std::atomic<int> g_dumpCount{ 0 };
@@ -196,16 +208,53 @@ static void* GetHookFuncByIndex(int i) {
 }
 
 // =========================
-// Helper SEH (bebas objek C++ agar aman dari error C2712)
+// Helper Pembacaan Memori Aman (MSVC SEH / MinGW VirtualQuery)
 // =========================
+#ifndef _MSC_VER
+static bool IsReadableRange(const void* addr, size_t bytes) {
+    if (!addr || bytes == 0) return false;
+    uintptr_t start = reinterpret_cast<uintptr_t>(addr);
+    uintptr_t end = start + bytes;
+    if (end < start) return false;
+
+    uintptr_t cur = start;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) == 0) {
+            return false;
+        }
+        if (mbi.State != MEM_COMMIT) return false;
+
+        const DWORD prot = mbi.Protect;
+        if ((prot & PAGE_GUARD) || (prot & PAGE_NOACCESS)) return false;
+
+        const DWORD readableMask =
+            PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+            PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        if ((prot & readableMask) == 0) return false;
+
+        uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (regionEnd <= cur) return false;
+        cur = regionEnd;
+    }
+    return true;
+}
+#endif
+
 static bool SafeReadPtrRaw(const void* addr, void** out) {
     if (!addr || !out) return false;
+#ifdef _MSC_VER
     __try {
         *out = *reinterpret_cast<void* const*>(addr);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+#else
+    if (!IsReadableRange(addr, sizeof(void*))) return false;
+    *out = *reinterpret_cast<void* const*>(addr);
+    return true;
+#endif
 }
 
 static bool SafeGetVtbl(const void* obj, void*** outVtbl) {
@@ -310,11 +359,14 @@ static void FormatAddr(const void* addr, char* out, size_t outSz) {
     std::snprintf(out, outSz, "0x%08X", static_cast<unsigned int>(reinterpret_cast<uintptr_t>(addr)));
 }
 
+// Hot-path: self pasti valid karena method vtable-nya sedang dipanggil
 static OrigVtbl GetOrigForObject(const void* self) {
-    void** vtbl = nullptr;
-    if (!SafeGetVtbl(self, &vtbl)) return OrigVtbl{};
+    if (!self) return OrigVtbl{};
+    void* raw = *reinterpret_cast<void* const*>(self);
+    if (!raw) return OrigVtbl{};
+    uintptr_t vtblKey = reinterpret_cast<uintptr_t>(raw);
     std::lock_guard<std::mutex> lock(g_vtblMtx);
-    auto it = g_origByVtbl.find(reinterpret_cast<uintptr_t>(vtbl));
+    auto it = g_origByVtbl.find(vtblKey);
     return (it != g_origByVtbl.end()) ? it->second : OrigVtbl{};
 }
 
@@ -346,8 +398,8 @@ static bool CanLogWorldHit() {
 
 static void RefreshBackBufferInfo(IDirect3DDevice9* self) {
     if (!g_bbDirty.load()) return;
-    ULONGLONG now = GetTickCount64();
-    if (now - g_lastBBTryTick.load() < 500) return;
+    DWORD now = GetTickCount();
+    if (static_cast<DWORD>(now - g_lastBBTryTick.load()) < 500) return;
     g_lastBBTryTick.store(now);
 
     IDirect3DSurface9* bb = nullptr;
@@ -396,7 +448,8 @@ static IDirect3DPixelShader9* GetOrCreateFallbackPS3(IDirect3DDevice9* self) {
         return nullptr;
     }
 
-    auto compileFn = reinterpret_cast<D3DCompile_t>(GetProcAddress(hComp, "D3DCompile"));
+    auto compileFn = reinterpret_cast<D3DCompile_t>(
+        reinterpret_cast<void*>(GetProcAddress(hComp, "D3DCompile")));
     if (!compileFn) {
         WriteLog("WARN: D3DCompile tidak ditemukan di d3dcompiler.");
         return nullptr;
@@ -438,7 +491,6 @@ static IDirect3DPixelShader9* GetOrCreateFallbackPS3(IDirect3DDevice9* self) {
 }
 
 // Dump tekstur RT ke BMP 24-bit (di-composite di atas ungu gelap 128,0,128)
-// sehingga teks putih maupun hitam terlihat jelas dan statistik alpha tercatat di log.
 static void DumpSurfaceStatsAndBmp(IDirect3DDevice9* self, IDirect3DSurface9* rtSurf,
                                    const RTStat& st, bool allowFileWrite) {
     D3DSURFACE_DESC desc{};
@@ -492,7 +544,7 @@ static void DumpSurfaceStatsAndBmp(IDirect3DDevice9* self, IDirect3DSurface9* rt
             bfh.bfSize = bfh.bfOffBits + static_cast<DWORD>(stride * desc.Height);
             bih.biSize = sizeof(bih);
             bih.biWidth = static_cast<LONG>(desc.Width);
-            bih.biHeight = -static_cast<LONG>(desc.Height); // top-down
+            bih.biHeight = -static_cast<LONG>(desc.Height);
             bih.biPlanes = 1;
             bih.biBitCount = 24;
             bih.biCompression = BI_RGB;
@@ -551,7 +603,6 @@ static HRESULT ExecutePatchedDraw(
     const UINT bbW = g_bbW.load();
     const UINT bbH = g_bbH.load();
 
-    // Cek render target aktif
     bool isOffscreen = false;
     bool isColorRT = false;
     bool isTrackedSelfRT = false;
@@ -585,7 +636,6 @@ static HRESULT ExecutePatchedDraw(
         g_totalOffscreenDraws.fetch_add(1);
     }
 
-    // Cek apakah tekstur stage 0 adalah tekstur RT yang pernah kita catat (kandidat mattext)
     uintptr_t tex0Ptr = 0;
     bool isMatTextWorldHit = false;
     UINT texW = 0, texH = 0;
@@ -613,7 +663,6 @@ static HRESULT ExecutePatchedDraw(
         }
     }
 
-    // Jika bukan OFFSCREEN_RT dan bukan WORLD_RT yang memakai tekstur RT terlacak, langsung jalan
     if (!isOffscreen && !isMatTextWorldHit) {
         return callOrig();
     }
@@ -627,7 +676,6 @@ static HRESULT ExecutePatchedDraw(
     const bool logHit = isMatTextWorldHit && CanLogWorldHit();
     if (isMatTextWorldHit) g_totalWorldHits.fetch_add(1);
 
-    // Baca state & shader sebelum ditambal
     DWORD origCW = 0x0F, origScissor = 0, origStencil = 0, origZ = 0, origCull = 0;
     DWORD origLight = 0, origFog = 0;
     DWORD origAT = 0, origARef = 0, origAFunc = 0;
@@ -666,7 +714,6 @@ static HRESULT ExecutePatchedDraw(
         if (origVS) vsMajor = GetVSVersionMajor(origVS);
     }
 
-    // Track perubahan agar hanya mengembalikan state yang diubah
     bool mCW = false, mScissor = false, mStencil = false, mZ = false, mCull = false;
     bool mLight = false, mFog = false, mAT = false, mAB = false, mTSS = false, mPS = false;
     const char* psAction = "KEEP";
@@ -676,7 +723,6 @@ static HRESULT ExecutePatchedDraw(
         if (origScissor)    { self->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE); mScissor = true; }
 
         if (isOffscreen) {
-            // Tambalan baking OFFSCREEN_RT (2D text -> tekstur)
             if (origStencil) { self->SetRenderState(D3DRS_STENCILENABLE, FALSE); mStencil = true; }
             if (origZ != D3DZB_FALSE) { self->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE); mZ = true; }
             if (origCull != D3DCULL_NONE) { self->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE); mCull = true; }
@@ -684,7 +730,6 @@ static HRESULT ExecutePatchedDraw(
             if (origFog)   { self->SetRenderState(D3DRS_FOGENABLE, FALSE); mFog = true; }
             if (origAT)    { self->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE); mAT = true; }
 
-            // Jika blend berupa no-op transparan (ZERO/ONE), perbaiki ke SRCALPHA/INVSRCALPHA
             if (origAB && origSrcB == D3DBLEND_ZERO && origDstB == D3DBLEND_ONE) {
                 self->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
                 self->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
@@ -700,7 +745,6 @@ static HRESULT ExecutePatchedDraw(
                 mTSS = true;
             }
         } else {
-            // Tambalan WORLD_RT saat memakai tekstur RT terlacak (mattext)
             if (g_cfg.forceNoCullWorld && origCull != D3DCULL_NONE) {
                 self->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
                 mCull = true;
@@ -732,8 +776,6 @@ static HRESULT ExecutePatchedDraw(
             }
         }
 
-        // Bypass Pixel Shader:
-        // Di D3D9, SetPixelShader(NULL) dilarang jika Vertex Shader versi 3.0!
         if (origPS != nullptr) {
             if (!origVS || vsMajor < 3) {
                 if (SUCCEEDED(self->SetPixelShader(nullptr))) {
@@ -756,7 +798,6 @@ static HRESULT ExecutePatchedDraw(
 
     HRESULT hr = callOrig();
 
-    // Restore state semula
     if (mPS)      self->SetPixelShader(origPS);
     if (mCW)      self->SetRenderState(D3DRS_COLORWRITEENABLE, origCW);
     if (mScissor) self->SetRenderState(D3DRS_SCISSORTESTENABLE, origScissor);
@@ -820,7 +861,6 @@ static HRESULT STDMETHODCALLTYPE HookReset(
     if (g_inBypass) return origFn(self, pParams);
     ScopedFlag guard(g_inBypass);
 
-    // Wajib lepas resource default-pool milik kita & bersihkan tracking sebelum Reset
     SafeRelease(g_fallbackPS3);
     g_fallbackPSDev = nullptr;
     g_triedCompilePS3 = false;
@@ -847,7 +887,6 @@ static HRESULT STDMETHODCALLTYPE HookSetRT(
     ScopedFlag guard(g_inBypass);
     RefreshBackBufferInfo(self);
 
-    // 1. Jika meninggalkan RT 0 offscreen yang baru selesai di-draw -> dump statistik & BMP
     IDirect3DSurface9* prevRT = nullptr;
     if (SUCCEEDED(self->GetRenderTarget(0, &prevRT)) && prevRT && prevRT != pRT) {
         RTStat toDump{};
@@ -873,10 +912,8 @@ static HRESULT STDMETHODCALLTYPE HookSetRT(
     }
     SafeRelease(prevRT);
 
-    // 2. Jalankan SetRenderTarget asli
     HRESULT hr = origFn(self, rtIndex, pRT);
 
-    // 3. Jika masuk ke RT offscreen baru -> catat tekstur container-nya untuk deteksi WORLD_RT
     if (SUCCEEDED(hr) && pRT) {
         D3DSURFACE_DESC desc{};
         if (SUCCEEDED(pRT->GetDesc(&desc))) {
@@ -889,10 +926,10 @@ static HRESULT STDMETHODCALLTYPE HookSetRT(
                 desc.Width <= 1024 && desc.Height <= 1024) {
                 IDirect3DTexture9* tex = nullptr;
                 uintptr_t texPtr = 0;
-                if (SUCCEEDED(pRT->GetContainer(__uuidof(IDirect3DTexture9),
+                if (SUCCEEDED(pRT->GetContainer(GetTex9IID(),
                                                 reinterpret_cast<void**>(&tex))) && tex) {
                     texPtr = reinterpret_cast<uintptr_t>(tex);
-                    SafeRelease(tex); // JANGAN AddRef permanen agar Reset tidak gagal
+                    SafeRelease(tex);
                 }
                 if (texPtr != 0) {
                     std::lock_guard<std::mutex> lock(g_rtMtx);
@@ -1034,7 +1071,8 @@ static void EnsureDeviceHooked(IDirect3DDevice9* dev) {
         if (warnWrap[i]) {
             char buf[96];
             FormatAddr(curFns[i], buf, sizeof(buf));
-            WriteLog("WARN: vtable[%zu] dibungkus mod lain (%s); tidak ditimpa balik.", kHookSlots[i], buf);
+            WriteLog("WARN: vtable[%u] dibungkus mod lain (%s); tidak ditimpa balik.",
+                     static_cast<unsigned int>(kHookSlots[i]), buf);
         }
         if (shouldPatch[i]) {
             if (PatchVtableSlot(vtbl, kHookSlots[i], GetHookFuncByIndex(i))) {
@@ -1062,7 +1100,7 @@ static void EnsureDeviceHooked(IDirect3DDevice9* dev) {
 static void RestoreAllVtables() {
     std::lock_guard<std::mutex> lock(g_vtblMtx);
     for (const auto& kv : g_origByVtbl) {
-        auto** vtbl = reinterpret_cast<void**>(kv.first);
+        void** vtbl = reinterpret_cast<void**>(kv.first);
         for (int i = 0; i < 6; ++i) {
             RestoreVtableSlot(vtbl, kHookSlots[i], GetHookFuncByIndex(i), kv.second.fn[i]);
         }
@@ -1086,23 +1124,24 @@ static DWORD WINAPI InitThread(LPVOID) {
     }
     if (!g_running.load()) return 0;
 
-    ULONGLONG lastSummary = GetTickCount64();
+    DWORD lastSummary = GetTickCount();
     while (g_running.load()) {
         void* devRaw = nullptr;
         if (SafeReadPtrRaw(reinterpret_cast<const void*>(g_cfg.devicePtrAddr), &devRaw) && devRaw) {
             EnsureDeviceHooked(reinterpret_cast<IDirect3DDevice9*>(devRaw));
         }
 
-        ULONGLONG now = GetTickCount64();
-        if (now - lastSummary >= 5000) {
+        DWORD now = GetTickCount();
+        if (static_cast<DWORD>(now - lastSummary) >= 5000) {
             lastSummary = now;
             size_t tracked = 0;
             {
                 std::lock_guard<std::mutex> lock(g_rtMtx);
                 tracked = g_trackedTexs.size();
             }
-            WriteLog("HEARTBEAT trackedRTs=%zu offscreenDraws=%u worldHits=%u dumps=%d",
-                     tracked, g_totalOffscreenDraws.load(), g_totalWorldHits.load(), g_dumpCount.load());
+            WriteLog("HEARTBEAT trackedRTs=%u offscreenDraws=%u worldHits=%u dumps=%d",
+                     static_cast<unsigned int>(tracked),
+                     g_totalOffscreenDraws.load(), g_totalWorldHits.load(), g_dumpCount.load());
         }
         Sleep(200);
     }
