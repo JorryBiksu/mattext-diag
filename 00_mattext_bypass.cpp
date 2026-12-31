@@ -32,9 +32,12 @@
 static constexpr uintptr_t ADDR_RWD3D9_DEVICE = 0xC97C28;
 
 static constexpr size_t VTBL_RESET           = 16;
+static constexpr size_t VTBL_UPDATESURFACE   = 30;
 static constexpr size_t VTBL_UPDATETEXTURE   = 31;
+static constexpr size_t VTBL_GETRTDATA       = 32;
 static constexpr size_t VTBL_STRETCHRECT     = 34;
 static constexpr size_t VTBL_SETRT           = 37;
+static constexpr size_t VTBL_SETTEXTURE      = 65;
 static constexpr size_t VTBL_DRAWPRIMITIVE   = 81;
 static constexpr size_t VTBL_DRAWINDEXED     = 82;
 static constexpr size_t VTBL_DRAWPRIMITIVEUP = 83;
@@ -42,8 +45,10 @@ static constexpr size_t VTBL_DRAWINDEXEDUP   = 84;
 
 static constexpr size_t MAX_HOOK_LAYERS      = 16;
 static constexpr DWORD  MAX_TEX_STAGES       = 8;
+static constexpr DWORD  MAX_SHADOW_STAGES    = 16;
 static constexpr size_t MAX_TRACKED_TEXS     = 512;
-static constexpr size_t MAX_UNTRACKED_SEEN   = 512;
+static constexpr size_t MAX_READBACK_ENTRIES = 256;
+static constexpr size_t MAX_SEEN_SET         = 4096;
 
 // Minimal ID3DBlob interface so we don't need d3dcompiler.h / d3dcompiler.lib
 struct ID3DBlob_Min : public IUnknown {
@@ -57,14 +62,17 @@ using PFN_D3DCompile = HRESULT(WINAPI*)(
     LPCSTR pTarget, UINT Flags1, UINT Flags2,
     ID3DBlob_Min** ppCode, ID3DBlob_Min** ppErrorMsgs);
 
-using PFN_Reset       = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
-using PFN_UpdateTex   = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, IDirect3DBaseTexture9*, IDirect3DBaseTexture9*);
-using PFN_StretchRect = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, IDirect3DSurface9*, const RECT*, IDirect3DSurface9*, const RECT*, D3DTEXTUREFILTERTYPE);
-using PFN_SetRT       = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, DWORD, IDirect3DSurface9*);
-using PFN_DP          = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT);
-using PFN_DIP         = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
-using PFN_DPUP        = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, const void*, UINT);
-using PFN_DIPUP       = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void*, D3DFORMAT, const void*, UINT);
+using PFN_Reset         = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+using PFN_UpdateSurface = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, IDirect3DSurface9*, const RECT*, IDirect3DSurface9*, const POINT*);
+using PFN_UpdateTex     = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, IDirect3DBaseTexture9*, IDirect3DBaseTexture9*);
+using PFN_GetRTData     = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, IDirect3DSurface9*, IDirect3DSurface9*);
+using PFN_StretchRect   = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, IDirect3DSurface9*, const RECT*, IDirect3DSurface9*, const RECT*, D3DTEXTUREFILTERTYPE);
+using PFN_SetRT         = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, DWORD, IDirect3DSurface9*);
+using PFN_SetTex        = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, DWORD, IDirect3DBaseTexture9*);
+using PFN_DP            = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT);
+using PFN_DIP           = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
+using PFN_DPUP          = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, const void*, UINT);
+using PFN_DIPUP         = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void*, D3DFORMAT, const void*, UINT);
 
 enum class DrawKind {
     DP,
@@ -80,13 +88,19 @@ struct Config {
     int ps3IgnoreVertexColor = 0;   // 1=sample tex2D only if vs_3_0 doesn't output COLOR0
     int enableDumps          = 1;   // 1=allow BMP dumps via GetRenderTargetData
     int useStackTrace        = 1;   // 1=walk stack frames for samp.dll detection
-    int logUntrackedRT       = 1;   // 1=log f=21/22 RT textures not found in g_trackedTexs
+    int logUntrackedRT       = 1;   // 1=log untracked f=21/22 RT textures
+    int logNonRtOddAspect    = 1;   // 1=log non-RT f=21/22 odd-aspect textures in SetTexture
     int maxBakedLogs         = 120;
     int maxOffscreenLogs     = 120;
-    int maxWorldHitLogs      = 120;
+    int maxRealHitLogs       = 120;
+    int maxCopyHitLogs       = 60;
+    int maxSetTexLogs        = 80;
+    int maxMismatchLogs      = 40;
     int maxEvictLogs         = 60;
     int maxUntrackedLogs     = 80;
+    int maxNonRtLogs         = 60;
     int maxCopyLogs          = 60;
+    int maxReadbackLogs      = 60;
     int maxNormalDumps       = 6;
     int maxRgbZeroDumps      = 6;
 };
@@ -100,6 +114,14 @@ struct TexMeta {
     bool      fromCopy    = false;
     uint32_t  draws       = 0;
     bool      bakedLogged = false;
+};
+
+struct ReadbackMeta {
+    UINT      w        = 0;
+    UINT      h        = 0;
+    D3DFORMAT fmt      = D3DFMT_UNKNOWN;
+    uintptr_t srcRT    = 0;
+    bool      fromSamp = false;
 };
 
 struct HookSlotState {
@@ -121,18 +143,22 @@ static CRITICAL_SECTION g_stateCs;
 static Config           g_cfg;
 
 static HookSlotState g_resetState{};
+static HookSlotState g_updateSurfState{};
 static HookSlotState g_updateTexState{};
+static HookSlotState g_getRTDataState{};
 static HookSlotState g_stretchRectState{};
 static HookSlotState g_setRTState{};
+static HookSlotState g_setTexState{};
 static HookSlotState g_dpState{};
 static HookSlotState g_dipState{};
 static HookSlotState g_dpupState{};
 static HookSlotState g_dipupState{};
 
-static DWORD g_tlsInReset = TLS_OUT_OF_INDEXES;
-static DWORD g_tlsInSetRT = TLS_OUT_OF_INDEXES;
-static DWORD g_tlsInDraw  = TLS_OUT_OF_INDEXES;
-static DWORD g_tlsInCopy  = TLS_OUT_OF_INDEXES;
+static DWORD g_tlsInReset  = TLS_OUT_OF_INDEXES;
+static DWORD g_tlsInSetRT  = TLS_OUT_OF_INDEXES;
+static DWORD g_tlsInSetTex = TLS_OUT_OF_INDEXES;
+static DWORD g_tlsInDraw   = TLS_OUT_OF_INDEXES;
+static DWORD g_tlsInCopy   = TLS_OUT_OF_INDEXES;
 
 static uintptr_t g_sampBase = 0;
 static uintptr_t g_sampEnd  = 0;
@@ -141,23 +167,36 @@ static UINT      g_bbW   = 0;
 static UINT      g_bbH   = 0;
 static D3DFORMAT g_bbFmt = D3DFMT_UNKNOWN;
 
-static std::unordered_map<uintptr_t, TexMeta>  g_trackedTexs;
-static std::unordered_map<uintptr_t, uint32_t> g_vsVerCache;
-static std::unordered_set<uint64_t>            g_untrackedSeen;
-static std::atomic<uint32_t> g_trackedCount{0};
+static std::unordered_map<uintptr_t, TexMeta>      g_trackedTexs;
+static std::unordered_map<uintptr_t, ReadbackMeta> g_readbackSurfs;
+static std::unordered_map<uintptr_t, ReadbackMeta> g_readbackTexs;
+static std::unordered_map<uintptr_t, uint32_t>     g_vsVerCache;
+static std::unordered_set<uint64_t>                g_untrackedSeen;
+static std::unordered_set<uint64_t>                g_nonRtSeen;
+static std::unordered_set<uint64_t>                g_setTexHitSeen;
+static std::unordered_set<uint64_t>                g_mismatchSeen;
+static std::unordered_set<uintptr_t>               g_setTexChecked;
+static std::atomic<uintptr_t>                      g_shadowTex[MAX_SHADOW_STAGES];
+static std::atomic<uint32_t>                       g_trackedCount{0};
+static std::atomic<uint32_t>                       g_readbackCount{0};
 
 static uintptr_t g_currentRT      = 0;
 static uint32_t  g_currentRTDraws = 0;
 static bool      g_isWorldRT      = false;
 
 static IDirect3DPixelShader9* g_fallbackPS3[MAX_TEX_STAGES] = {};
-static IDirect3DDevice9*      g_ps3Device   = nullptr;
+static IDirect3DDevice9*      g_ps3Device    = nullptr;
 static bool                   g_ps3InitTried = false;
 
 static std::atomic<uint32_t> g_offscreenDraws{0};
-static std::atomic<uint32_t> g_worldHits{0};
+static std::atomic<uint32_t> g_realWorldHits{0};
+static std::atomic<uint32_t> g_copyWorldHits{0};
+static std::atomic<uint32_t> g_setTexHits{0};
+static std::atomic<uint32_t> g_shadowMismatches{0};
 static std::atomic<uint32_t> g_staleEvicted{0};
 static std::atomic<uint32_t> g_copiesTracked{0};
+static std::atomic<uint32_t> g_readbacks{0};
+static std::atomic<uint32_t> g_totalSetTex{0};
 static std::atomic<uint32_t> g_totalDP{0};
 static std::atomic<uint32_t> g_totalDIP{0};
 static std::atomic<uint32_t> g_totalDPUP{0};
@@ -166,10 +205,15 @@ static std::atomic<uint32_t> g_totalDIPUP{0};
 static std::atomic<int> g_trackLogs{0};
 static std::atomic<int> g_bakedLogs{0};
 static std::atomic<int> g_offscreenLogs{0};
-static std::atomic<int> g_worldHitLogs{0};
+static std::atomic<int> g_realHitLogs{0};
+static std::atomic<int> g_copyHitLogs{0};
+static std::atomic<int> g_setTexLogs{0};
+static std::atomic<int> g_mismatchLogs{0};
 static std::atomic<int> g_evictLogs{0};
 static std::atomic<int> g_untrackedLogs{0};
+static std::atomic<int> g_nonRtLogs{0};
 static std::atomic<int> g_copyLogs{0};
+static std::atomic<int> g_readbackLogs{0};
 
 static std::atomic<uint32_t> g_dumpIdx{0};
 static std::atomic<int>      g_normalDumps{0};
@@ -226,6 +270,26 @@ static void LogFmt(const char* fmt, ...) {
     LeaveCriticalSection(&g_logCs);
 }
 
+static const char* FormatFmtStr(D3DFORMAT fmt, char buf[16]) {
+    unsigned v = static_cast<unsigned>(fmt);
+    if (v == 21) return "A8R8G8B8";
+    if (v == 22) return "X8R8G8B8";
+    if (v == 20) return "R8G8B8";
+    if (v == 113) return "A16B16G16R16F";
+    if (v == 114) return "R32F";
+    unsigned char c0 = static_cast<unsigned char>(v & 0xFF);
+    unsigned char c1 = static_cast<unsigned char>((v >> 8) & 0xFF);
+    unsigned char c2 = static_cast<unsigned char>((v >> 16) & 0xFF);
+    unsigned char c3 = static_cast<unsigned char>((v >> 24) & 0xFF);
+    if (c0 >= 32 && c0 < 127 && c1 >= 32 && c1 < 127 &&
+        c2 >= 32 && c2 < 127 && c3 >= 32 && c3 < 127) {
+        std::snprintf(buf, 16, "%c%c%c%c", c0, c1, c2, c3);
+    } else {
+        std::snprintf(buf, 16, "%u", v);
+    }
+    return buf;
+}
+
 static std::string GetDirOfModule(HMODULE mod) {
     char path[MAX_PATH] = {};
     GetModuleFileNameA(mod, path, MAX_PATH);
@@ -264,12 +328,18 @@ static void LoadConfig() {
     g_cfg.enableDumps          = GetPrivateProfileIntA("Config", "EnableDumps", 1, g_iniPath.c_str());
     g_cfg.useStackTrace        = GetPrivateProfileIntA("Config", "UseStackTrace", 1, g_iniPath.c_str());
     g_cfg.logUntrackedRT       = GetPrivateProfileIntA("Config", "LogUntrackedRT", 1, g_iniPath.c_str());
+    g_cfg.logNonRtOddAspect    = GetPrivateProfileIntA("Config", "LogNonRtOddAspect", 1, g_iniPath.c_str());
     g_cfg.maxBakedLogs         = GetPrivateProfileIntA("Config", "MaxBakedLogs", 120, g_iniPath.c_str());
     g_cfg.maxOffscreenLogs     = GetPrivateProfileIntA("Config", "MaxOffscreenLogs", 120, g_iniPath.c_str());
-    g_cfg.maxWorldHitLogs      = GetPrivateProfileIntA("Config", "MaxWorldHitLogs", 120, g_iniPath.c_str());
+    g_cfg.maxRealHitLogs       = GetPrivateProfileIntA("Config", "MaxRealHitLogs", 120, g_iniPath.c_str());
+    g_cfg.maxCopyHitLogs       = GetPrivateProfileIntA("Config", "MaxCopyHitLogs", 60, g_iniPath.c_str());
+    g_cfg.maxSetTexLogs        = GetPrivateProfileIntA("Config", "MaxSetTexLogs", 80, g_iniPath.c_str());
+    g_cfg.maxMismatchLogs      = GetPrivateProfileIntA("Config", "MaxMismatchLogs", 40, g_iniPath.c_str());
     g_cfg.maxEvictLogs         = GetPrivateProfileIntA("Config", "MaxEvictLogs", 60, g_iniPath.c_str());
     g_cfg.maxUntrackedLogs     = GetPrivateProfileIntA("Config", "MaxUntrackedLogs", 80, g_iniPath.c_str());
+    g_cfg.maxNonRtLogs         = GetPrivateProfileIntA("Config", "MaxNonRtLogs", 60, g_iniPath.c_str());
     g_cfg.maxCopyLogs          = GetPrivateProfileIntA("Config", "MaxCopyLogs", 60, g_iniPath.c_str());
+    g_cfg.maxReadbackLogs      = GetPrivateProfileIntA("Config", "MaxReadbackLogs", 60, g_iniPath.c_str());
     g_cfg.maxNormalDumps       = GetPrivateProfileIntA("Config", "MaxNormalDumps", 6, g_iniPath.c_str());
     g_cfg.maxRgbZeroDumps      = GetPrivateProfileIntA("Config", "MaxRgbZeroDumps", 6, g_iniPath.c_str());
 }
@@ -340,9 +410,12 @@ static bool IsPowerOfTwo(UINT v) {
     return v != 0 && (v & (v - 1)) == 0;
 }
 
-static bool IsCandidateRT(UINT w, UINT h, D3DFORMAT fmt, bool fromSamp) {
-    if (!fromSamp) return false;
-    if (fmt != D3DFMT_A8R8G8B8 && fmt != D3DFMT_X8R8G8B8) return false;
+static bool IsUncompressedARGB(D3DFORMAT fmt) {
+    return fmt == D3DFMT_A8R8G8B8 || fmt == D3DFMT_X8R8G8B8;
+}
+
+static bool IsCandidateRTDescOnly(UINT w, UINT h, D3DFORMAT fmt) {
+    if (!IsUncompressedARGB(fmt)) return false;
     if (!IsPowerOfTwo(w) || !IsPowerOfTwo(h)) return false;
     if (w > 512 || h > 512) return false;
     if (w < 128 && h < 128) return false;
@@ -350,13 +423,64 @@ static bool IsCandidateRT(UINT w, UINT h, D3DFORMAT fmt, bool fromSamp) {
     return true;
 }
 
-static bool IsCandidateRTDescOnly(UINT w, UINT h, D3DFORMAT fmt) {
-    if (fmt != D3DFMT_A8R8G8B8 && fmt != D3DFMT_X8R8G8B8) return false;
-    if (!IsPowerOfTwo(w) || !IsPowerOfTwo(h)) return false;
-    if (w > 512 || h > 512) return false;
-    if (w < 128 && h < 128) return false;
-    if (w < 16 || h < 16) return false;
-    return true;
+static bool IsCandidateRT(UINT w, UINT h, D3DFORMAT fmt, bool fromSamp) {
+    if (!fromSamp) return false;
+    return IsCandidateRTDescOnly(w, h, fmt);
+}
+
+static bool IsOddMatTextSize(UINT w, UINT h) {
+    return (w == 512 && h == 128) ||
+           (w == 512 && h == 256) ||
+           (w == 256 && h == 128) ||
+           (w == 256 && h == 64)  ||
+           (w == 256 && h == 32)  ||
+           (w == 128 && h == 64)  ||
+           (w == 128 && h == 32);
+}
+
+static bool GetTex2DInfo(IDirect3DBaseTexture9* baseTex, uintptr_t& outTex2DPtr, D3DSURFACE_DESC& outDesc) {
+    outTex2DPtr = 0;
+    outDesc = {};
+    if (!baseTex || baseTex->GetType() != D3DRTYPE_TEXTURE) return false;
+
+    IDirect3DTexture9* t2d = nullptr;
+    if (FAILED(baseTex->QueryInterface(IID_IDirect3DTexture9,
+                                       reinterpret_cast<void**>(&t2d))) || !t2d) {
+        return false;
+    }
+    bool ok = SUCCEEDED(t2d->GetLevelDesc(0, &outDesc));
+    if (ok) outTex2DPtr = reinterpret_cast<uintptr_t>(t2d);
+    t2d->Release();
+    return ok;
+}
+
+static bool ValidateTrackedMeta(const TexMeta& meta, const D3DSURFACE_DESC& td) {
+    bool usageOk = meta.fromCopy
+        ? (td.Usage == meta.usage)
+        : ((td.Usage & D3DUSAGE_RENDERTARGET) != 0);
+    return td.Width == meta.w && td.Height == meta.h && td.Format == meta.fmt && usageOk;
+}
+
+static void EvictStaleTracked(uintptr_t ptr, const char* tag, DWORD stage,
+                              const TexMeta& meta, const D3DSURFACE_DESC& td, DWORD rtype) {
+    EnterCriticalSection(&g_stateCs);
+    auto it = g_trackedTexs.find(ptr);
+    if (it != g_trackedTexs.end()) {
+        g_trackedTexs.erase(it);
+        g_trackedCount.store(static_cast<uint32_t>(g_trackedTexs.size()), std::memory_order_relaxed);
+    }
+    LeaveCriticalSection(&g_stateCs);
+
+    g_staleEvicted.fetch_add(1, std::memory_order_relaxed);
+    if (g_evictLogs.fetch_add(1, std::memory_order_relaxed) < g_cfg.maxEvictLogs) {
+        char bakedFmt[16] = {}, nowFmt[16] = {};
+        LogFmt("STALE_EVICT[%s] stage=%u tex=0x%08X baked=%ux%u(%s,copy=%d) "
+               "now=%ux%u(%s,usage=0x%X,type=%u)",
+               tag, stage, static_cast<unsigned>(ptr),
+               meta.w, meta.h, FormatFmtStr(meta.fmt, bakedFmt), meta.fromCopy ? 1 : 0,
+               td.Width, td.Height, FormatFmtStr(td.Format, nowFmt),
+               static_cast<unsigned>(td.Usage), static_cast<unsigned>(rtype));
+    }
 }
 
 static void UpdateBackbufferInfo(IDirect3DDevice9* dev) {
@@ -481,34 +605,33 @@ static void EnsureFallbackPS3(IDirect3DDevice9* dev) {
            okCount, static_cast<unsigned>(MAX_TEX_STAGES), g_cfg.ps3IgnoreVertexColor);
 }
 
-static void TrackCopiedTextureIfSourceTracked(const char* copyTag, uintptr_t srcPtr,
-                                              IDirect3DTexture9* dstTex) {
-    if (!srcPtr || !dstTex) return;
-    uintptr_t dstPtr = reinterpret_cast<uintptr_t>(dstTex);
-    if (dstPtr == srcPtr) return;
+static void RegisterCopiedTexture(const char* copyTag, void* callerAddr,
+                                  uintptr_t srcPtr, const D3DSURFACE_DESC& srcDesc,
+                                  bool srcFromSamp, uintptr_t dstPtr,
+                                  const D3DSURFACE_DESC& dstDesc) {
+    if (!srcPtr || !dstPtr || dstPtr == srcPtr) return;
 
-    bool srcTracked = false;
-    bool srcFromSamp = false;
-    EnterCriticalSection(&g_stateCs);
-    auto sit = g_trackedTexs.find(srcPtr);
-    if (sit != g_trackedTexs.end()) {
-        srcTracked  = true;
-        srcFromSamp = sit->second.fromSamp;
+    char sf[16] = {}, df[16] = {};
+    if (!IsUncompressedARGB(dstDesc.Format) ||
+        dstDesc.Width != srcDesc.Width || dstDesc.Height != srcDesc.Height) {
+        if (g_copyLogs.fetch_add(1, std::memory_order_relaxed) < g_cfg.maxCopyLogs) {
+            LogFmt("TEX_COPY_SKIP[%s] caller=%s src=0x%08X(%ux%u,%s) -> dst=0x%08X(%ux%u,%s,usage=0x%X)",
+                   copyTag, FormatOwnerOffset(callerAddr).c_str(),
+                   static_cast<unsigned>(srcPtr), srcDesc.Width, srcDesc.Height, FormatFmtStr(srcDesc.Format, sf),
+                   static_cast<unsigned>(dstPtr), dstDesc.Width, dstDesc.Height, FormatFmtStr(dstDesc.Format, df),
+                   static_cast<unsigned>(dstDesc.Usage));
+        }
+        return;
     }
-    LeaveCriticalSection(&g_stateCs);
-    if (!srcTracked) return;
-
-    D3DSURFACE_DESC dd{};
-    if (FAILED(dstTex->GetLevelDesc(0, &dd))) return;
 
     bool added = false;
     EnterCriticalSection(&g_stateCs);
     if (g_trackedTexs.size() < MAX_TRACKED_TEXS || g_trackedTexs.find(dstPtr) != g_trackedTexs.end()) {
         TexMeta& m    = g_trackedTexs[dstPtr];
-        m.w           = dd.Width;
-        m.h           = dd.Height;
-        m.fmt         = dd.Format;
-        m.usage       = dd.Usage;
+        m.w           = dstDesc.Width;
+        m.h           = dstDesc.Height;
+        m.fmt         = dstDesc.Format;
+        m.usage       = dstDesc.Usage;
         m.fromSamp    = srcFromSamp;
         m.fromCopy    = true;
         m.draws       = 0;
@@ -521,14 +644,32 @@ static void TrackCopiedTextureIfSourceTracked(const char* copyTag, uintptr_t src
     if (added) {
         g_copiesTracked.fetch_add(1, std::memory_order_relaxed);
         if (g_copyLogs.fetch_add(1, std::memory_order_relaxed) < g_cfg.maxCopyLogs) {
-            LogFmt("TEX_COPY[%s] src=0x%08X -> dst=0x%08X %ux%u(f=%u,usage=0x%X)",
-                   copyTag,
-                   static_cast<unsigned>(srcPtr),
-                   static_cast<unsigned>(dstPtr),
-                   dd.Width, dd.Height,
-                   static_cast<unsigned>(dd.Format),
-                   static_cast<unsigned>(dd.Usage));
+            LogFmt("TEX_COPY[%s] caller=%s src=0x%08X(%ux%u,%s) -> dst=0x%08X(%ux%u,%s,usage=0x%X,pool=%u)",
+                   copyTag, FormatOwnerOffset(callerAddr).c_str(),
+                   static_cast<unsigned>(srcPtr), srcDesc.Width, srcDesc.Height, FormatFmtStr(srcDesc.Format, sf),
+                   static_cast<unsigned>(dstPtr), dstDesc.Width, dstDesc.Height, FormatFmtStr(dstDesc.Format, df),
+                   static_cast<unsigned>(dstDesc.Usage), static_cast<unsigned>(dstDesc.Pool));
         }
+    }
+}
+
+static void ClearTransientCachesOnReset() {
+    EnterCriticalSection(&g_stateCs);
+    g_trackedTexs.clear();
+    g_readbackSurfs.clear();
+    g_readbackTexs.clear();
+    g_vsVerCache.clear();
+    g_untrackedSeen.clear();
+    g_nonRtSeen.clear();
+    g_setTexHitSeen.clear();
+    g_mismatchSeen.clear();
+    g_setTexChecked.clear();
+    g_trackedCount.store(0, std::memory_order_relaxed);
+    g_readbackCount.store(0, std::memory_order_relaxed);
+    LeaveCriticalSection(&g_stateCs);
+
+    for (DWORD i = 0; i < MAX_SHADOW_STAGES; ++i) {
+        g_shadowTex[i].store(0, std::memory_order_relaxed);
     }
 }
 
@@ -570,7 +711,6 @@ static bool SaveSurfaceToBMP(const char* path, UINT w, UINT h, D3DFORMAT fmt,
             uint8_t r = static_cast<uint8_t>((px >> 16) & 0xFF);
             uint8_t a = static_cast<uint8_t>((px >> 24) & 0xFF);
             if (fmt == D3DFMT_A8R8G8B8) {
-                // Blend over purple (128,0,128) so black alpha-only text stays visible
                 r = static_cast<uint8_t>((r * a + 128u * (255u - a)) / 255u);
                 g = static_cast<uint8_t>((g * a) / 255u);
                 b = static_cast<uint8_t>((b * a + 128u * (255u - a)) / 255u);
@@ -591,7 +731,7 @@ static void AnalyzeAndMaybeDump(IDirect3DDevice9* dev, IDirect3DSurface9* rtSurf
 
     D3DSURFACE_DESC sd{};
     if (FAILED(rtSurf->GetDesc(&sd)) || sd.MultiSampleType != D3DMULTISAMPLE_NONE) return;
-    if (sd.Format != D3DFMT_A8R8G8B8 && sd.Format != D3DFMT_X8R8G8B8) return;
+    if (!IsUncompressedARGB(sd.Format)) return;
     if (sd.Width == 0 || sd.Height == 0 || sd.Width > 512 || sd.Height > 512) return;
 
     IDirect3DSurface9* sysSurf = nullptr;
@@ -600,7 +740,14 @@ static void AnalyzeAndMaybeDump(IDirect3DDevice9* dev, IDirect3DSurface9* rtSurf
         return;
     }
 
-    if (SUCCEEDED(dev->GetRenderTargetData(rtSurf, sysSurf))) {
+    HRESULT hrCopy = E_FAIL;
+    {
+        // Prevent our own GetRenderTargetData hook from logging our dumper readback
+        TlsFlagGuard copyGuard(g_tlsInCopy);
+        hrCopy = dev->GetRenderTargetData(rtSurf, sysSurf);
+    }
+
+    if (SUCCEEDED(hrCopy)) {
         D3DLOCKED_RECT lr{};
         if (SUCCEEDED(sysSurf->LockRect(&lr, nullptr, D3DLOCK_READONLY)) && lr.pBits) {
             const uint8_t* bits = static_cast<const uint8_t*>(lr.pBits);
@@ -748,7 +895,7 @@ static HRESULT ExecutePatchedDraw(IDirect3DDevice9* self, DrawKind kind, const c
     }
 
     // ------------------------------------------------------------------------
-    // Case B: Non-candidate-bake draw -> scan stage 0..7 (no g_isWorldRT gate)
+    // Case B: Non-candidate-bake draw -> scan stage 0..7 + compare shadowTex
     // ------------------------------------------------------------------------
     const bool checkUntracked = (g_cfg.logUntrackedRT != 0) &&
                                 (g_untrackedLogs.load(std::memory_order_relaxed) < g_cfg.maxUntrackedLogs);
@@ -761,9 +908,45 @@ static HRESULT ExecutePatchedDraw(IDirect3DDevice9* self, DrawKind kind, const c
 
         for (DWORD stage = 0; stage < MAX_TEX_STAGES; ++stage) {
             IDirect3DBaseTexture9* baseTex = nullptr;
-            if (FAILED(self->GetTexture(stage, &baseTex)) || !baseTex) continue;
+            if (FAILED(self->GetTexture(stage, &baseTex)) || !baseTex) {
+                uintptr_t shPtr = g_shadowTex[stage].load(std::memory_order_relaxed);
+                if (shPtr != 0 && g_mismatchLogs.load(std::memory_order_relaxed) < g_cfg.maxMismatchLogs) {
+                    uint64_t key = (static_cast<uint64_t>(shPtr) << 4) | static_cast<uint64_t>(stage & 0xF);
+                    bool first = false;
+                    EnterCriticalSection(&g_stateCs);
+                    if (g_mismatchSeen.size() < MAX_SEEN_SET && g_mismatchSeen.find(key) == g_mismatchSeen.end()) {
+                        g_mismatchSeen.insert(key);
+                        first = true;
+                    }
+                    LeaveCriticalSection(&g_stateCs);
+                    if (first && g_mismatchLogs.fetch_add(1, std::memory_order_relaxed) < g_cfg.maxMismatchLogs) {
+                        g_shadowMismatches.fetch_add(1, std::memory_order_relaxed);
+                        LogFmt("SHADOW_MISMATCH[%s] stage=%u shadow=0x%08X getTex=NULL prim=%u",
+                               drawTag, stage, static_cast<unsigned>(shPtr), primCount);
+                    }
+                }
+                continue;
+            }
 
             uintptr_t ptr = reinterpret_cast<uintptr_t>(baseTex);
+            uintptr_t shPtr = g_shadowTex[stage].load(std::memory_order_relaxed);
+            if (shPtr != 0 && shPtr != ptr &&
+                g_mismatchLogs.load(std::memory_order_relaxed) < g_cfg.maxMismatchLogs) {
+                uint64_t key = (static_cast<uint64_t>(shPtr) << 4) | static_cast<uint64_t>(stage & 0xF);
+                bool first = false;
+                EnterCriticalSection(&g_stateCs);
+                if (g_mismatchSeen.size() < MAX_SEEN_SET && g_mismatchSeen.find(key) == g_mismatchSeen.end()) {
+                    g_mismatchSeen.insert(key);
+                    first = true;
+                }
+                LeaveCriticalSection(&g_stateCs);
+                if (first && g_mismatchLogs.fetch_add(1, std::memory_order_relaxed) < g_cfg.maxMismatchLogs) {
+                    g_shadowMismatches.fetch_add(1, std::memory_order_relaxed);
+                    LogFmt("SHADOW_MISMATCH[%s] stage=%u shadow=0x%08X getTex=0x%08X prim=%u",
+                           drawTag, stage, static_cast<unsigned>(shPtr), static_cast<unsigned>(ptr), primCount);
+                }
+            }
+
             TexMeta meta{};
             bool found = false;
 
@@ -779,50 +962,46 @@ static HRESULT ExecutePatchedDraw(IDirect3DDevice9* self, DrawKind kind, const c
 
             if (!found) {
                 if (checkUntracked && baseTex->GetType() == D3DRTYPE_TEXTURE) {
-                    IDirect3DTexture9* t2d = nullptr;
-                    if (SUCCEEDED(baseTex->QueryInterface(IID_IDirect3DTexture9,
-                                                          reinterpret_cast<void**>(&t2d))) && t2d) {
-                        D3DSURFACE_DESC td{};
-                        if (SUCCEEDED(t2d->GetLevelDesc(0, &td)) &&
-                            (td.Usage & D3DUSAGE_RENDERTARGET) != 0 &&
-                            IsCandidateRTDescOnly(td.Width, td.Height, td.Format)) {
-                            uint64_t seenKey = (static_cast<uint64_t>(ptr) << 4) | static_cast<uint64_t>(stage & 0xF);
-                            bool firstSeen = false;
-                            EnterCriticalSection(&g_stateCs);
-                            if (g_untrackedSeen.size() < MAX_UNTRACKED_SEEN &&
-                                g_untrackedSeen.find(seenKey) == g_untrackedSeen.end()) {
-                                g_untrackedSeen.insert(seenKey);
-                                firstSeen = true;
-                            }
-                            LeaveCriticalSection(&g_stateCs);
-
-                            if (firstSeen &&
-                                g_untrackedLogs.fetch_add(1, std::memory_order_relaxed) < g_cfg.maxUntrackedLogs) {
-                                UINT rtW = 0, rtH = 0;
-                                D3DFORMAT rtFmt = D3DFMT_UNKNOWN;
-                                GetCurrentRTInfo(self, rtW, rtH, rtFmt);
-
-                                IDirect3DPixelShader9*  dbgPS = nullptr;
-                                IDirect3DVertexShader9* dbgVS = nullptr;
-                                self->GetPixelShader(&dbgPS);
-                                self->GetVertexShader(&dbgVS);
-                                uint32_t vsMaj = GetVSVersionMajor(dbgVS);
-
-                                LogFmt("UNTRACKED_RT[%s] stage=%u isWorldRT=%d rt=%ux%u(f=%u) "
-                                       "tex=0x%08X %ux%u(f=%u,usage=0x%X) PS=%d VS=%d(v%u) prim=%u",
-                                       drawTag, stage, g_isWorldRT ? 1 : 0,
-                                       rtW, rtH, static_cast<unsigned>(rtFmt),
-                                       static_cast<unsigned>(ptr),
-                                       td.Width, td.Height,
-                                       static_cast<unsigned>(td.Format),
-                                       static_cast<unsigned>(td.Usage),
-                                       dbgPS ? 1 : 0, dbgVS ? 1 : 0, vsMaj, primCount);
-
-                                if (dbgPS) dbgPS->Release();
-                                if (dbgVS) dbgVS->Release();
-                            }
+                    uintptr_t t2dPtr = 0;
+                    D3DSURFACE_DESC td{};
+                    if (GetTex2DInfo(baseTex, t2dPtr, td) &&
+                        (td.Usage & D3DUSAGE_RENDERTARGET) != 0 &&
+                        IsCandidateRTDescOnly(td.Width, td.Height, td.Format)) {
+                        uint64_t seenKey = (static_cast<uint64_t>(t2dPtr) << 4) | static_cast<uint64_t>(stage & 0xF);
+                        bool firstSeen = false;
+                        EnterCriticalSection(&g_stateCs);
+                        if (g_untrackedSeen.size() < MAX_SEEN_SET &&
+                            g_untrackedSeen.find(seenKey) == g_untrackedSeen.end()) {
+                            g_untrackedSeen.insert(seenKey);
+                            firstSeen = true;
                         }
-                        t2d->Release();
+                        LeaveCriticalSection(&g_stateCs);
+
+                        if (firstSeen &&
+                            g_untrackedLogs.fetch_add(1, std::memory_order_relaxed) < g_cfg.maxUntrackedLogs) {
+                            UINT rtW = 0, rtH = 0;
+                            D3DFORMAT rtFmt = D3DFMT_UNKNOWN;
+                            GetCurrentRTInfo(self, rtW, rtH, rtFmt);
+
+                            IDirect3DPixelShader9*  dbgPS = nullptr;
+                            IDirect3DVertexShader9* dbgVS = nullptr;
+                            self->GetPixelShader(&dbgPS);
+                            self->GetVertexShader(&dbgVS);
+                            uint32_t vsMaj = GetVSVersionMajor(dbgVS);
+                            char tf[16] = {}, rf[16] = {};
+
+                            LogFmt("UNTRACKED_RT[%s] stage=%u isWorldRT=%d rt=%ux%u(%s) "
+                                   "tex=0x%08X(t2d=0x%08X) %ux%u(%s,usage=0x%X,pool=%u) PS=%d VS=%d(v%u) prim=%u",
+                                   drawTag, stage, g_isWorldRT ? 1 : 0,
+                                   rtW, rtH, FormatFmtStr(rtFmt, rf),
+                                   static_cast<unsigned>(ptr), static_cast<unsigned>(t2dPtr),
+                                   td.Width, td.Height, FormatFmtStr(td.Format, tf),
+                                   static_cast<unsigned>(td.Usage), static_cast<unsigned>(td.Pool),
+                                   dbgPS ? 1 : 0, dbgVS ? 1 : 0, vsMaj, primCount);
+
+                            if (dbgPS) dbgPS->Release();
+                            if (dbgVS) dbgVS->Release();
+                        }
                     }
                 }
                 baseTex->Release();
@@ -830,39 +1009,12 @@ static HRESULT ExecutePatchedDraw(IDirect3DDevice9* self, DrawKind kind, const c
             }
 
             D3DSURFACE_DESC td{};
+            uintptr_t t2dPtr = 0;
             D3DRESOURCETYPE rtype = baseTex->GetType();
-            bool valid = false;
-            if (rtype == D3DRTYPE_TEXTURE) {
-                IDirect3DTexture9* tex2d = nullptr;
-                if (SUCCEEDED(baseTex->QueryInterface(IID_IDirect3DTexture9,
-                                                      reinterpret_cast<void**>(&tex2d))) && tex2d) {
-                    if (SUCCEEDED(tex2d->GetLevelDesc(0, &td))) {
-                        bool usageOk = meta.fromCopy
-                            ? (td.Usage == meta.usage)
-                            : ((td.Usage & D3DUSAGE_RENDERTARGET) != 0);
-                        if (td.Width == meta.w && td.Height == meta.h && td.Format == meta.fmt && usageOk) {
-                            valid = true;
-                        }
-                    }
-                    tex2d->Release();
-                }
-            }
+            bool valid = GetTex2DInfo(baseTex, t2dPtr, td) && ValidateTrackedMeta(meta, td);
 
             if (!valid) {
-                EnterCriticalSection(&g_stateCs);
-                g_trackedTexs.erase(ptr);
-                g_trackedCount.store(static_cast<uint32_t>(g_trackedTexs.size()), std::memory_order_relaxed);
-                LeaveCriticalSection(&g_stateCs);
-
-                g_staleEvicted.fetch_add(1, std::memory_order_relaxed);
-                if (g_evictLogs.fetch_add(1, std::memory_order_relaxed) < g_cfg.maxEvictLogs) {
-                    LogFmt("STALE_EVICT[%s] stage=%u tex=0x%08X baked=%ux%u(f=%u,copy=%d) "
-                           "now=%ux%u(f=%u,usage=0x%X,type=%u)",
-                           drawTag, stage, static_cast<unsigned>(ptr),
-                           meta.w, meta.h, static_cast<unsigned>(meta.fmt), meta.fromCopy ? 1 : 0,
-                           td.Width, td.Height, static_cast<unsigned>(td.Format),
-                           static_cast<unsigned>(td.Usage), static_cast<unsigned>(rtype));
-                }
+                EvictStaleTracked(ptr, drawTag, stage, meta, td, static_cast<DWORD>(rtype));
                 baseTex->Release();
                 continue;
             }
@@ -875,7 +1027,11 @@ static HRESULT ExecutePatchedDraw(IDirect3DDevice9* self, DrawKind kind, const c
         }
 
         if (hitStage >= 0) {
-            g_worldHits.fetch_add(1, std::memory_order_relaxed);
+            if (hitMeta.fromCopy) {
+                g_copyWorldHits.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                g_realWorldHits.fetch_add(1, std::memory_order_relaxed);
+            }
 
             IDirect3DPixelShader9*  origPS = nullptr;
             IDirect3DVertexShader9* origVS = nullptr;
@@ -911,7 +1067,11 @@ static HRESULT ExecutePatchedDraw(IDirect3DDevice9* self, DrawKind kind, const c
                 action = "PS=0(FFP)";
             }
 
-            if (g_worldHitLogs.fetch_add(1, std::memory_order_relaxed) < g_cfg.maxWorldHitLogs) {
+            bool doLog = hitMeta.fromCopy
+                ? (g_copyHitLogs.fetch_add(1, std::memory_order_relaxed) < g_cfg.maxCopyHitLogs)
+                : (g_realHitLogs.fetch_add(1, std::memory_order_relaxed) < g_cfg.maxRealHitLogs);
+
+            if (doLog) {
                 UINT rtW = 0, rtH = 0;
                 D3DFORMAT rtFmt = D3DFMT_UNKNOWN;
                 GetCurrentRTInfo(self, rtW, rtH, rtFmt);
@@ -928,12 +1088,13 @@ static HRESULT ExecutePatchedDraw(IDirect3DDevice9* self, DrawKind kind, const c
                 self->GetRenderState(D3DRS_ZENABLE, &z);
                 self->GetTextureStageState(static_cast<DWORD>(hitStage), D3DTSS_COLOROP, &cop);
                 self->GetTextureStageState(static_cast<DWORD>(hitStage), D3DTSS_ALPHAOP, &aop);
+                char tf[16] = {}, rf[16] = {};
 
-                LogFmt("WORLD_RT_HIT[%s] isWorldRT=%d rt=%ux%u(f=%u) stage=%d tex=0x%08X(%ux%u,f=%u,copy=%d) "
+                LogFmt("WORLD_RT_HIT[%s] isWorldRT=%d rt=%ux%u(%s) stage=%d tex=0x%08X(%ux%u,%s,copy=%d) "
                        "%s VS=%d(v%u) FVF=0x%X AB=%u(s=%u,d=%u) AT=%u(ref=%u,fn=%u) Z=%u TSS(c=%u,a=%u) prim=%u",
-                       drawTag, g_isWorldRT ? 1 : 0, rtW, rtH, static_cast<unsigned>(rtFmt),
+                       drawTag, g_isWorldRT ? 1 : 0, rtW, rtH, FormatFmtStr(rtFmt, rf),
                        hitStage, static_cast<unsigned>(hitPtr),
-                       hitMeta.w, hitMeta.h, static_cast<unsigned>(hitMeta.fmt), hitMeta.fromCopy ? 1 : 0,
+                       hitMeta.w, hitMeta.h, FormatFmtStr(hitMeta.fmt, tf), hitMeta.fromCopy ? 1 : 0,
                        action, origVS ? 1 : 0, vsMajor, static_cast<unsigned>(fvf),
                        ab, srcB, dstB, at, atRef, atFn, z, cop, aop, primCount);
             }
@@ -955,13 +1116,7 @@ static HRESULT HookReset_Impl(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS* pp,
     }
     TlsFlagGuard guard(g_tlsInReset);
 
-    EnterCriticalSection(&g_stateCs);
-    g_trackedTexs.clear();
-    g_trackedCount.store(0, std::memory_order_relaxed);
-    g_vsVerCache.clear();
-    g_untrackedSeen.clear();
-    LeaveCriticalSection(&g_stateCs);
-
+    ClearTransientCachesOnReset();
     g_currentRT      = 0;
     g_currentRTDraws = 0;
     g_isWorldRT      = false;
@@ -975,28 +1130,223 @@ static HRESULT HookReset_Impl(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS* pp,
     return hr;
 }
 
-static HRESULT HookUpdateTex_Impl(IDirect3DDevice9* self, IDirect3DBaseTexture9* pSrc,
-                                  IDirect3DBaseTexture9* pDst, PFN_UpdateTex origFn) {
-    HRESULT hr = origFn(self, pSrc, pDst);
-    if (FAILED(hr) || !g_cfg.enabled || !pSrc || !pDst || TlsIsSet(g_tlsInCopy) ||
+static HRESULT HookGetRTData_Impl(IDirect3DDevice9* self, IDirect3DSurface9* pSrcSurf,
+                                  IDirect3DSurface9* pDstSurf, void* callerAddr, PFN_GetRTData origFn) {
+    HRESULT hr = origFn(self, pSrcSurf, pDstSurf);
+    if (FAILED(hr) || !g_cfg.enabled || !pSrcSurf || !pDstSurf || TlsIsSet(g_tlsInCopy) ||
         g_trackedCount.load(std::memory_order_relaxed) == 0) {
         return hr;
     }
     TlsFlagGuard guard(g_tlsInCopy);
 
-    if (pSrc->GetType() == D3DRTYPE_TEXTURE && pDst->GetType() == D3DRTYPE_TEXTURE) {
+    D3DSURFACE_DESC srcSd{};
+    if (FAILED(pSrcSurf->GetDesc(&srcSd))) return hr;
+
+    IDirect3DTexture9* srcTex = nullptr;
+    if (SUCCEEDED(pSrcSurf->GetContainer(IID_IDirect3DTexture9,
+                                         reinterpret_cast<void**>(&srcTex))) && srcTex) {
+        uintptr_t srcPtr = reinterpret_cast<uintptr_t>(srcTex);
+        TexMeta meta{};
+        bool found = false;
+
+        EnterCriticalSection(&g_stateCs);
+        auto it = g_trackedTexs.find(srcPtr);
+        if (it != g_trackedTexs.end()) {
+            meta = it->second;
+            found = true;
+        }
+        LeaveCriticalSection(&g_stateCs);
+
+        if (found) {
+            if (!ValidateTrackedMeta(meta, srcSd)) {
+                EvictStaleTracked(srcPtr, "GetRTData", 0, meta, srcSd, static_cast<DWORD>(D3DRTYPE_TEXTURE));
+            } else {
+                D3DSURFACE_DESC dstSd{};
+                if (SUCCEEDED(pDstSurf->GetDesc(&dstSd))) {
+                    uintptr_t dstSurfPtr = reinterpret_cast<uintptr_t>(pDstSurf);
+                    uintptr_t dstTexPtr  = 0;
+                    IDirect3DTexture9* dstTex = nullptr;
+                    if (SUCCEEDED(pDstSurf->GetContainer(IID_IDirect3DTexture9,
+                                                         reinterpret_cast<void**>(&dstTex))) && dstTex) {
+                        dstTexPtr = reinterpret_cast<uintptr_t>(dstTex);
+                        dstTex->Release();
+                    }
+
+                    ReadbackMeta rm{};
+                    rm.w        = dstSd.Width;
+                    rm.h        = dstSd.Height;
+                    rm.fmt      = dstSd.Format;
+                    rm.srcRT    = srcPtr;
+                    rm.fromSamp = meta.fromSamp;
+
+                    EnterCriticalSection(&g_stateCs);
+                    if (g_readbackSurfs.size() >= MAX_READBACK_ENTRIES) g_readbackSurfs.clear();
+                    g_readbackSurfs[dstSurfPtr] = rm;
+                    if (dstTexPtr != 0) {
+                        if (g_readbackTexs.size() >= MAX_READBACK_ENTRIES) g_readbackTexs.clear();
+                        g_readbackTexs[dstTexPtr] = rm;
+                    }
+                    g_readbackCount.store(static_cast<uint32_t>(g_readbackSurfs.size() + g_readbackTexs.size()),
+                                          std::memory_order_relaxed);
+                    LeaveCriticalSection(&g_stateCs);
+
+                    g_readbacks.fetch_add(1, std::memory_order_relaxed);
+                    if (g_readbackLogs.fetch_add(1, std::memory_order_relaxed) < g_cfg.maxReadbackLogs) {
+                        char sf[16] = {}, df[16] = {};
+                        LogFmt("RT_READBACK[GetRTData] caller=%s src=0x%08X(%ux%u,%s) -> dstSurf=0x%08X dstTex=0x%08X(%ux%u,%s,pool=%u)",
+                               FormatOwnerOffset(callerAddr).c_str(),
+                               static_cast<unsigned>(srcPtr), srcSd.Width, srcSd.Height, FormatFmtStr(srcSd.Format, sf),
+                               static_cast<unsigned>(dstSurfPtr), static_cast<unsigned>(dstTexPtr),
+                               dstSd.Width, dstSd.Height, FormatFmtStr(dstSd.Format, df),
+                               static_cast<unsigned>(dstSd.Pool));
+                    }
+                }
+            }
+        }
+        srcTex->Release();
+    }
+    return hr;
+}
+
+static HRESULT HookUpdateSurface_Impl(IDirect3DDevice9* self, IDirect3DSurface9* pSrcSurf,
+                                      const RECT* pSrcRect, IDirect3DSurface9* pDstSurf,
+                                      const POINT* pDstPt, void* callerAddr, PFN_UpdateSurface origFn) {
+    HRESULT hr = origFn(self, pSrcSurf, pSrcRect, pDstSurf, pDstPt);
+    if (FAILED(hr) || !g_cfg.enabled || !pSrcSurf || !pDstSurf || TlsIsSet(g_tlsInCopy)) {
+        return hr;
+    }
+    if (g_trackedCount.load(std::memory_order_relaxed) == 0 &&
+        g_readbackCount.load(std::memory_order_relaxed) == 0) {
+        return hr;
+    }
+    TlsFlagGuard guard(g_tlsInCopy);
+
+    D3DSURFACE_DESC srcSd{};
+    if (FAILED(pSrcSurf->GetDesc(&srcSd))) return hr;
+
+    uintptr_t srcSurfPtr = reinterpret_cast<uintptr_t>(pSrcSurf);
+    bool match = false;
+    bool fromSamp = false;
+    uintptr_t logSrcPtr = srcSurfPtr;
+
+    EnterCriticalSection(&g_stateCs);
+    auto rit = g_readbackSurfs.find(srcSurfPtr);
+    if (rit != g_readbackSurfs.end()) {
+        if (rit->second.w == srcSd.Width && rit->second.h == srcSd.Height && rit->second.fmt == srcSd.Format) {
+            match = true;
+            fromSamp = rit->second.fromSamp;
+            logSrcPtr = rit->second.srcRT;
+        } else {
+            g_readbackSurfs.erase(rit);
+        }
+    }
+    LeaveCriticalSection(&g_stateCs);
+
+    if (!match && g_trackedCount.load(std::memory_order_relaxed) > 0) {
         IDirect3DTexture9* srcTex = nullptr;
-        IDirect3DTexture9* dstTex = nullptr;
-        if (SUCCEEDED(pSrc->QueryInterface(IID_IDirect3DTexture9,
-                                           reinterpret_cast<void**>(&srcTex))) && srcTex) {
-            if (SUCCEEDED(pDst->QueryInterface(IID_IDirect3DTexture9,
-                                               reinterpret_cast<void**>(&dstTex))) && dstTex) {
-                TrackCopiedTextureIfSourceTracked("UpdateTexture",
-                                                   reinterpret_cast<uintptr_t>(srcTex), dstTex);
-                dstTex->Release();
+        if (SUCCEEDED(pSrcSurf->GetContainer(IID_IDirect3DTexture9,
+                                             reinterpret_cast<void**>(&srcTex))) && srcTex) {
+            uintptr_t srcTexPtr = reinterpret_cast<uintptr_t>(srcTex);
+            TexMeta meta{};
+            bool found = false;
+
+            EnterCriticalSection(&g_stateCs);
+            auto it = g_trackedTexs.find(srcTexPtr);
+            if (it != g_trackedTexs.end()) {
+                meta = it->second;
+                found = true;
+            }
+            LeaveCriticalSection(&g_stateCs);
+
+            if (found) {
+                if (ValidateTrackedMeta(meta, srcSd)) {
+                    match = true;
+                    fromSamp = meta.fromSamp;
+                    logSrcPtr = srcTexPtr;
+                } else {
+                    EvictStaleTracked(srcTexPtr, "UpdateSurface", 0, meta, srcSd, static_cast<DWORD>(D3DRTYPE_TEXTURE));
+                }
             }
             srcTex->Release();
         }
+    }
+
+    if (match) {
+        IDirect3DTexture9* dstTex = nullptr;
+        if (SUCCEEDED(pDstSurf->GetContainer(IID_IDirect3DTexture9,
+                                             reinterpret_cast<void**>(&dstTex))) && dstTex) {
+            D3DSURFACE_DESC dstSd{};
+            if (SUCCEEDED(dstTex->GetLevelDesc(0, &dstSd))) {
+                RegisterCopiedTexture("UpdateSurface", callerAddr, logSrcPtr, srcSd, fromSamp,
+                                      reinterpret_cast<uintptr_t>(dstTex), dstSd);
+            }
+            dstTex->Release();
+        }
+    }
+    return hr;
+}
+
+static HRESULT HookUpdateTex_Impl(IDirect3DDevice9* self, IDirect3DBaseTexture9* pSrc,
+                                  IDirect3DBaseTexture9* pDst, void* callerAddr, PFN_UpdateTex origFn) {
+    HRESULT hr = origFn(self, pSrc, pDst);
+    if (FAILED(hr) || !g_cfg.enabled || !pSrc || !pDst || TlsIsSet(g_tlsInCopy)) {
+        return hr;
+    }
+    if (g_trackedCount.load(std::memory_order_relaxed) == 0 &&
+        g_readbackCount.load(std::memory_order_relaxed) == 0) {
+        return hr;
+    }
+    TlsFlagGuard guard(g_tlsInCopy);
+
+    uintptr_t srcTexPtr = 0, dstTexPtr = 0;
+    D3DSURFACE_DESC srcSd{}, dstSd{};
+    if (!GetTex2DInfo(pSrc, srcTexPtr, srcSd) || !GetTex2DInfo(pDst, dstTexPtr, dstSd)) {
+        return hr;
+    }
+
+    bool match = false;
+    bool fromSamp = false;
+    uintptr_t logSrcPtr = srcTexPtr;
+
+    EnterCriticalSection(&g_stateCs);
+    auto rit = g_readbackTexs.find(srcTexPtr);
+    if (rit != g_readbackTexs.end()) {
+        if (rit->second.w == srcSd.Width && rit->second.h == srcSd.Height && rit->second.fmt == srcSd.Format) {
+            match = true;
+            fromSamp = rit->second.fromSamp;
+            logSrcPtr = rit->second.srcRT;
+        } else {
+            g_readbackTexs.erase(rit);
+        }
+    }
+    LeaveCriticalSection(&g_stateCs);
+
+    if (!match && g_trackedCount.load(std::memory_order_relaxed) > 0) {
+        TexMeta meta{};
+        bool found = false;
+
+        EnterCriticalSection(&g_stateCs);
+        auto it = g_trackedTexs.find(srcTexPtr);
+        if (it != g_trackedTexs.end()) {
+            meta = it->second;
+            found = true;
+        }
+        LeaveCriticalSection(&g_stateCs);
+
+        if (found) {
+            // Crucial v5 fix: verify src still matches original RT desc before trusting pointer
+            if (ValidateTrackedMeta(meta, srcSd)) {
+                match = true;
+                fromSamp = meta.fromSamp;
+                logSrcPtr = srcTexPtr;
+            } else {
+                EvictStaleTracked(srcTexPtr, "UpdateTexture", 0, meta, srcSd, static_cast<DWORD>(D3DRTYPE_TEXTURE));
+            }
+        }
+    }
+
+    if (match) {
+        RegisterCopiedTexture("UpdateTexture", callerAddr, logSrcPtr, srcSd, fromSamp, dstTexPtr, dstSd);
     }
     return hr;
 }
@@ -1004,7 +1354,7 @@ static HRESULT HookUpdateTex_Impl(IDirect3DDevice9* self, IDirect3DBaseTexture9*
 static HRESULT HookStretchRect_Impl(IDirect3DDevice9* self, IDirect3DSurface9* pSrcSurf,
                                     const RECT* pSrcRect, IDirect3DSurface9* pDstSurf,
                                     const RECT* pDstRect, D3DTEXTUREFILTERTYPE filter,
-                                    PFN_StretchRect origFn) {
+                                    void* callerAddr, PFN_StretchRect origFn) {
     HRESULT hr = origFn(self, pSrcSurf, pSrcRect, pDstSurf, pDstRect, filter);
     if (FAILED(hr) || !g_cfg.enabled || !pSrcSurf || !pDstSurf || TlsIsSet(g_tlsInCopy) ||
         g_trackedCount.load(std::memory_order_relaxed) == 0) {
@@ -1012,23 +1362,171 @@ static HRESULT HookStretchRect_Impl(IDirect3DDevice9* self, IDirect3DSurface9* p
     }
     TlsFlagGuard guard(g_tlsInCopy);
 
+    D3DSURFACE_DESC srcSd{};
+    if (FAILED(pSrcSurf->GetDesc(&srcSd))) return hr;
+
     IDirect3DTexture9* srcTex = nullptr;
     if (SUCCEEDED(pSrcSurf->GetContainer(IID_IDirect3DTexture9,
                                          reinterpret_cast<void**>(&srcTex))) && srcTex) {
         uintptr_t srcPtr = reinterpret_cast<uintptr_t>(srcTex);
-        IDirect3DTexture9* dstTex = nullptr;
-        if (SUCCEEDED(pDstSurf->GetContainer(IID_IDirect3DTexture9,
-                                             reinterpret_cast<void**>(&dstTex))) && dstTex) {
-            TrackCopiedTextureIfSourceTracked("StretchRect", srcPtr, dstTex);
-            dstTex->Release();
+        TexMeta meta{};
+        bool found = false;
+
+        EnterCriticalSection(&g_stateCs);
+        auto it = g_trackedTexs.find(srcPtr);
+        if (it != g_trackedTexs.end()) {
+            meta = it->second;
+            found = true;
+        }
+        LeaveCriticalSection(&g_stateCs);
+
+        if (found) {
+            if (!ValidateTrackedMeta(meta, srcSd)) {
+                EvictStaleTracked(srcPtr, "StretchRect", 0, meta, srcSd, static_cast<DWORD>(D3DRTYPE_TEXTURE));
+            } else {
+                IDirect3DTexture9* dstTex = nullptr;
+                if (SUCCEEDED(pDstSurf->GetContainer(IID_IDirect3DTexture9,
+                                                     reinterpret_cast<void**>(&dstTex))) && dstTex) {
+                    D3DSURFACE_DESC dstSd{};
+                    if (SUCCEEDED(dstTex->GetLevelDesc(0, &dstSd))) {
+                        RegisterCopiedTexture("StretchRect", callerAddr, srcPtr, srcSd, meta.fromSamp,
+                                              reinterpret_cast<uintptr_t>(dstTex), dstSd);
+                    }
+                    dstTex->Release();
+                }
+            }
         }
         srcTex->Release();
     }
     return hr;
 }
 
+static HRESULT HookSetTex_Impl(IDirect3DDevice9* self, DWORD stage,
+                               IDirect3DBaseTexture9* pTex, void* callerAddr, PFN_SetTex origFn) {
+    if (!g_cfg.enabled || TlsIsSet(g_tlsInSetTex)) {
+        return origFn(self, stage, pTex);
+    }
+    TlsFlagGuard guard(g_tlsInSetTex);
+
+    g_totalSetTex.fetch_add(1, std::memory_order_relaxed);
+    if (stage < MAX_SHADOW_STAGES) {
+        g_shadowTex[stage].store(0, std::memory_order_relaxed);
+    }
+
+    if (!pTex) {
+        return origFn(self, stage, pTex);
+    }
+
+    uintptr_t ptr = reinterpret_cast<uintptr_t>(pTex);
+    bool hasTracked = (g_trackedCount.load(std::memory_order_relaxed) > 0);
+    TexMeta meta{};
+    bool found = false;
+
+    if (hasTracked) {
+        EnterCriticalSection(&g_stateCs);
+        auto it = g_trackedTexs.find(ptr);
+        if (it != g_trackedTexs.end()) {
+            meta = it->second;
+            found = true;
+        }
+        LeaveCriticalSection(&g_stateCs);
+    }
+
+    if (found) {
+        uintptr_t t2dPtr = 0;
+        D3DSURFACE_DESC td{};
+        D3DRESOURCETYPE rtype = pTex->GetType();
+        if (GetTex2DInfo(pTex, t2dPtr, td) && ValidateTrackedMeta(meta, td)) {
+            if (stage < MAX_SHADOW_STAGES) {
+                g_shadowTex[stage].store(ptr, std::memory_order_relaxed);
+            }
+            g_setTexHits.fetch_add(1, std::memory_order_relaxed);
+
+            uint64_t key = (static_cast<uint64_t>(ptr) << 4) | static_cast<uint64_t>(stage & 0xF);
+            bool first = false;
+            EnterCriticalSection(&g_stateCs);
+            if (g_setTexHitSeen.size() < MAX_SEEN_SET && g_setTexHitSeen.find(key) == g_setTexHitSeen.end()) {
+                g_setTexHitSeen.insert(key);
+                first = true;
+            }
+            LeaveCriticalSection(&g_stateCs);
+
+            if (first && g_setTexLogs.fetch_add(1, std::memory_order_relaxed) < g_cfg.maxSetTexLogs) {
+                char tf[16] = {};
+                LogFmt("SET_TEX_HIT caller=%s stage=%u tex=0x%08X(t2d=0x%08X) %ux%u(%s,usage=0x%X,pool=%u,copy=%d)",
+                       FormatOwnerOffset(callerAddr).c_str(), stage,
+                       static_cast<unsigned>(ptr), static_cast<unsigned>(t2dPtr),
+                       td.Width, td.Height, FormatFmtStr(td.Format, tf),
+                       static_cast<unsigned>(td.Usage), static_cast<unsigned>(td.Pool),
+                       meta.fromCopy ? 1 : 0);
+            }
+        } else {
+            EvictStaleTracked(ptr, "SetTex", stage, meta, td, static_cast<DWORD>(rtype));
+        }
+        return origFn(self, stage, pTex);
+    }
+
+    // One-time inspection per texture pointer while diagnostic quotas remain
+    bool wantRT    = (g_cfg.logUntrackedRT != 0) && (g_untrackedLogs.load(std::memory_order_relaxed) < g_cfg.maxUntrackedLogs);
+    bool wantNonRT = (g_cfg.logNonRtOddAspect != 0) && (g_nonRtLogs.load(std::memory_order_relaxed) < g_cfg.maxNonRtLogs);
+    if (wantRT || wantNonRT) {
+        bool shouldInspect = false;
+        EnterCriticalSection(&g_stateCs);
+        if (g_setTexChecked.size() < MAX_SEEN_SET && g_setTexChecked.find(ptr) == g_setTexChecked.end()) {
+            g_setTexChecked.insert(ptr);
+            shouldInspect = true;
+        }
+        LeaveCriticalSection(&g_stateCs);
+
+        if (shouldInspect && pTex->GetType() == D3DRTYPE_TEXTURE) {
+            uintptr_t t2dPtr = 0;
+            D3DSURFACE_DESC td{};
+            if (GetTex2DInfo(pTex, t2dPtr, td) && IsUncompressedARGB(td.Format)) {
+                bool isRT = (td.Usage & D3DUSAGE_RENDERTARGET) != 0;
+                if (isRT && wantRT && (td.Width <= 1024 && td.Height <= 1024)) {
+                    uint64_t key = (static_cast<uint64_t>(t2dPtr) << 4) | static_cast<uint64_t>(stage & 0xF);
+                    bool first = false;
+                    EnterCriticalSection(&g_stateCs);
+                    if (g_untrackedSeen.size() < MAX_SEEN_SET && g_untrackedSeen.find(key) == g_untrackedSeen.end()) {
+                        g_untrackedSeen.insert(key);
+                        first = true;
+                    }
+                    LeaveCriticalSection(&g_stateCs);
+                    if (first && g_untrackedLogs.fetch_add(1, std::memory_order_relaxed) < g_cfg.maxUntrackedLogs) {
+                        char tf[16] = {};
+                        LogFmt("UNTRACKED_RT[SetTex] caller=%s stage=%u tex=0x%08X(t2d=0x%08X) %ux%u(%s,usage=0x%X,pool=%u)",
+                               FormatOwnerOffset(callerAddr).c_str(), stage,
+                               static_cast<unsigned>(ptr), static_cast<unsigned>(t2dPtr),
+                               td.Width, td.Height, FormatFmtStr(td.Format, tf),
+                               static_cast<unsigned>(td.Usage), static_cast<unsigned>(td.Pool));
+                    }
+                } else if (!isRT && wantNonRT && IsOddMatTextSize(td.Width, td.Height)) {
+                    uint64_t key = (static_cast<uint64_t>(t2dPtr) << 4) | static_cast<uint64_t>(stage & 0xF);
+                    bool first = false;
+                    EnterCriticalSection(&g_stateCs);
+                    if (g_nonRtSeen.size() < MAX_SEEN_SET && g_nonRtSeen.find(key) == g_nonRtSeen.end()) {
+                        g_nonRtSeen.insert(key);
+                        first = true;
+                    }
+                    LeaveCriticalSection(&g_stateCs);
+                    if (first && g_nonRtLogs.fetch_add(1, std::memory_order_relaxed) < g_cfg.maxNonRtLogs) {
+                        char tf[16] = {};
+                        LogFmt("UNTRACKED_NONRT[SetTex] caller=%s stage=%u tex=0x%08X(t2d=0x%08X) %ux%u(%s,usage=0x%X,pool=%u)",
+                               FormatOwnerOffset(callerAddr).c_str(), stage,
+                               static_cast<unsigned>(ptr), static_cast<unsigned>(t2dPtr),
+                               td.Width, td.Height, FormatFmtStr(td.Format, tf),
+                               static_cast<unsigned>(td.Usage), static_cast<unsigned>(td.Pool));
+                    }
+                }
+            }
+        }
+    }
+
+    return origFn(self, stage, pTex);
+}
+
 static HRESULT HookSetRT_Impl(IDirect3DDevice9* self, DWORD rtIndex,
-                              IDirect3DSurface9* pRenderTarget, PFN_SetRT origFn) {
+                              IDirect3DSurface9* pRenderTarget, void* callerAddr, PFN_SetRT origFn) {
     if (rtIndex != 0 || TlsIsSet(g_tlsInSetRT)) {
         return origFn(self, rtIndex, pRenderTarget);
     }
@@ -1090,7 +1588,7 @@ static HRESULT HookSetRT_Impl(IDirect3DDevice9* self, DWORD rtIndex,
                 if (g_bbW > 0 && g_bbH > 0 && sd.Width == g_bbW && sd.Height == g_bbH) {
                     g_isWorldRT = true;
                 } else {
-                    bool fromSamp = IsCalledFromSamp(GET_RET_ADDR());
+                    bool fromSamp = IsCalledFromSamp(callerAddr);
                     if (IsCandidateRT(sd.Width, sd.Height, sd.Format, fromSamp)) {
                         IDirect3DTexture9* tex = nullptr;
                         if (SUCCEEDED(pRenderTarget->GetContainer(IID_IDirect3DTexture9,
@@ -1128,14 +1626,21 @@ static HRESULT HookSetRT_Impl(IDirect3DDevice9* self, DWORD rtIndex,
                                 it->second.bakedLogged = false;
                                 newlyTracked = true;
                             }
+                            if (newlyTracked) {
+                                // Fresh SetTexture inspection after new RT is allocated/baked
+                                g_setTexChecked.clear();
+                            }
                             LeaveCriticalSection(&g_stateCs);
 
                             g_currentRT = texPtr;
                             if (newlyTracked &&
                                 g_trackLogs.fetch_add(1, std::memory_order_relaxed) < g_cfg.maxBakedLogs) {
-                                LogFmt("RT_TRACK tex=0x%08X %ux%u(f=%u,samp=%d)",
+                                LogFmt("RT_TRACK tex=0x%08X %ux%u(f=%u,usage=0x%X,pool=%u,samp=%d)",
                                        static_cast<unsigned>(texPtr), sd.Width, sd.Height,
-                                       static_cast<unsigned>(sd.Format), fromSamp ? 1 : 0);
+                                       static_cast<unsigned>(sd.Format),
+                                       static_cast<unsigned>(sd.Usage),
+                                       static_cast<unsigned>(sd.Pool),
+                                       fromSamp ? 1 : 0);
                             }
                             tex->Release();
                         }
@@ -1159,12 +1664,30 @@ static HRESULT STDMETHODCALLTYPE HookReset_T(IDirect3DDevice9* self, D3DPRESENT_
 }
 
 template <size_t N>
+static HRESULT STDMETHODCALLTYPE HookUpdateSurface_T(IDirect3DDevice9* self,
+                                                     IDirect3DSurface9* src, const RECT* srcRect,
+                                                     IDirect3DSurface9* dst, const POINT* dstPt) {
+    auto origFn = reinterpret_cast<PFN_UpdateSurface>(g_updateSurfState.origs[N].load(std::memory_order_acquire));
+    if (!origFn) return D3DERR_INVALIDCALL;
+    return HookUpdateSurface_Impl(self, src, srcRect, dst, dstPt, GET_RET_ADDR(), origFn);
+}
+
+template <size_t N>
 static HRESULT STDMETHODCALLTYPE HookUpdateTex_T(IDirect3DDevice9* self,
                                                  IDirect3DBaseTexture9* src,
                                                  IDirect3DBaseTexture9* dst) {
     auto origFn = reinterpret_cast<PFN_UpdateTex>(g_updateTexState.origs[N].load(std::memory_order_acquire));
     if (!origFn) return D3DERR_INVALIDCALL;
-    return HookUpdateTex_Impl(self, src, dst, origFn);
+    return HookUpdateTex_Impl(self, src, dst, GET_RET_ADDR(), origFn);
+}
+
+template <size_t N>
+static HRESULT STDMETHODCALLTYPE HookGetRTData_T(IDirect3DDevice9* self,
+                                                 IDirect3DSurface9* src,
+                                                 IDirect3DSurface9* dst) {
+    auto origFn = reinterpret_cast<PFN_GetRTData>(g_getRTDataState.origs[N].load(std::memory_order_acquire));
+    if (!origFn) return D3DERR_INVALIDCALL;
+    return HookGetRTData_Impl(self, src, dst, GET_RET_ADDR(), origFn);
 }
 
 template <size_t N>
@@ -1174,14 +1697,21 @@ static HRESULT STDMETHODCALLTYPE HookStretchRect_T(IDirect3DDevice9* self,
                                                    D3DTEXTUREFILTERTYPE filter) {
     auto origFn = reinterpret_cast<PFN_StretchRect>(g_stretchRectState.origs[N].load(std::memory_order_acquire));
     if (!origFn) return D3DERR_INVALIDCALL;
-    return HookStretchRect_Impl(self, src, srcRect, dst, dstRect, filter, origFn);
+    return HookStretchRect_Impl(self, src, srcRect, dst, dstRect, filter, GET_RET_ADDR(), origFn);
 }
 
 template <size_t N>
 static HRESULT STDMETHODCALLTYPE HookSetRT_T(IDirect3DDevice9* self, DWORD rtIndex, IDirect3DSurface9* rt) {
     auto origFn = reinterpret_cast<PFN_SetRT>(g_setRTState.origs[N].load(std::memory_order_acquire));
     if (!origFn) return D3DERR_INVALIDCALL;
-    return HookSetRT_Impl(self, rtIndex, rt, origFn);
+    return HookSetRT_Impl(self, rtIndex, rt, GET_RET_ADDR(), origFn);
+}
+
+template <size_t N>
+static HRESULT STDMETHODCALLTYPE HookSetTex_T(IDirect3DDevice9* self, DWORD stage, IDirect3DBaseTexture9* tex) {
+    auto origFn = reinterpret_cast<PFN_SetTex>(g_setTexState.origs[N].load(std::memory_order_acquire));
+    if (!origFn) return D3DERR_INVALIDCALL;
+    return HookSetTex_Impl(self, stage, tex, GET_RET_ADDR(), origFn);
 }
 
 template <size_t N>
@@ -1240,9 +1770,12 @@ static HRESULT STDMETHODCALLTYPE HookDIPUP_T(IDirect3DDevice9* self, D3DPRIMITIV
     };
 
 DECL_STUB_ARRAY(k_resetStubs,       HookReset_T)
+DECL_STUB_ARRAY(k_updateSurfStubs,  HookUpdateSurface_T)
 DECL_STUB_ARRAY(k_updateTexStubs,   HookUpdateTex_T)
+DECL_STUB_ARRAY(k_getRTDataStubs,   HookGetRTData_T)
 DECL_STUB_ARRAY(k_stretchRectStubs, HookStretchRect_T)
 DECL_STUB_ARRAY(k_setRTStubs,       HookSetRT_T)
+DECL_STUB_ARRAY(k_setTexStubs,      HookSetTex_T)
 DECL_STUB_ARRAY(k_dpStubs,          HookDP_T)
 DECL_STUB_ARRAY(k_dipStubs,         HookDIP_T)
 DECL_STUB_ARRAY(k_dpupStubs,        HookDPUP_T)
@@ -1305,14 +1838,17 @@ static void CheckAndRefreshHooks(IDirect3DDevice9* dev) {
     if (!SafeReadPtr(reinterpret_cast<uintptr_t>(dev), &vtblPtr) || !vtblPtr) return;
     void** vtbl = reinterpret_cast<void**>(vtblPtr);
 
-    EnsureVTableHook(vtbl, VTBL_RESET,           "Reset",       g_resetState,       k_resetStubs);
-    EnsureVTableHook(vtbl, VTBL_UPDATETEXTURE,   "UpdateTex",   g_updateTexState,   k_updateTexStubs);
-    EnsureVTableHook(vtbl, VTBL_STRETCHRECT,     "StretchRect", g_stretchRectState, k_stretchRectStubs);
-    EnsureVTableHook(vtbl, VTBL_SETRT,           "SetRT",       g_setRTState,       k_setRTStubs);
-    EnsureVTableHook(vtbl, VTBL_DRAWPRIMITIVE,   "DP",          g_dpState,          k_dpStubs);
-    EnsureVTableHook(vtbl, VTBL_DRAWINDEXED,     "DIP",         g_dipState,         k_dipStubs);
-    EnsureVTableHook(vtbl, VTBL_DRAWPRIMITIVEUP, "DPUP",        g_dpupState,        k_dpupStubs);
-    EnsureVTableHook(vtbl, VTBL_DRAWINDEXEDUP,   "DIPUP",       g_dipupState,       k_dipupStubs);
+    EnsureVTableHook(vtbl, VTBL_RESET,           "Reset",         g_resetState,       k_resetStubs);
+    EnsureVTableHook(vtbl, VTBL_UPDATESURFACE,   "UpdateSurface", g_updateSurfState,  k_updateSurfStubs);
+    EnsureVTableHook(vtbl, VTBL_UPDATETEXTURE,   "UpdateTex",     g_updateTexState,   k_updateTexStubs);
+    EnsureVTableHook(vtbl, VTBL_GETRTDATA,       "GetRTData",     g_getRTDataState,   k_getRTDataStubs);
+    EnsureVTableHook(vtbl, VTBL_STRETCHRECT,     "StretchRect",   g_stretchRectState, k_stretchRectStubs);
+    EnsureVTableHook(vtbl, VTBL_SETRT,           "SetRT",         g_setRTState,       k_setRTStubs);
+    EnsureVTableHook(vtbl, VTBL_SETTEXTURE,      "SetTex",        g_setTexState,      k_setTexStubs);
+    EnsureVTableHook(vtbl, VTBL_DRAWPRIMITIVE,   "DP",            g_dpState,          k_dpStubs);
+    EnsureVTableHook(vtbl, VTBL_DRAWINDEXED,     "DIP",           g_dipState,         k_dipStubs);
+    EnsureVTableHook(vtbl, VTBL_DRAWPRIMITIVEUP, "DPUP",          g_dpupState,        k_dpupStubs);
+    EnsureVTableHook(vtbl, VTBL_DRAWINDEXEDUP,   "DIPUP",         g_dipupState,       k_dipupStubs);
 }
 
 static DWORD WINAPI WatcherThread(LPVOID) {
@@ -1322,13 +1858,10 @@ static DWORD WINAPI WatcherThread(LPVOID) {
     LoadConfig();
 
     g_logFile = std::fopen(g_logPath.c_str(), "a");
-    LogFmt("INIT v4 Enabled=%d Mode=%d OffscreenPatch=%d PS3IgnoreVertexColor=%d "
-           "EnableDumps=%d UseStackTrace=%d LogUntrackedRT=%d "
-           "Max(untracked=%d,copy=%d) Dumps(normal=%d,rgb0=%d)",
+    LogFmt("INIT v5 Enabled=%d Mode=%d OffscreenPatch=%d PS3IgnoreVertexColor=%d "
+           "EnableDumps=%d UseStackTrace=%d LogUntrackedRT=%d LogNonRtOddAspect=%d",
            g_cfg.enabled, g_cfg.mode, g_cfg.offscreenPatch, g_cfg.ps3IgnoreVertexColor,
-           g_cfg.enableDumps, g_cfg.useStackTrace, g_cfg.logUntrackedRT,
-           g_cfg.maxUntrackedLogs, g_cfg.maxCopyLogs,
-           g_cfg.maxNormalDumps, g_cfg.maxRgbZeroDumps);
+           g_cfg.enableDumps, g_cfg.useStackTrace, g_cfg.logUntrackedRT, g_cfg.logNonRtOddAspect);
 
     IDirect3DDevice9* dev = nullptr;
     while ((dev = SafeGetGameDevice()) == nullptr) {
@@ -1350,16 +1883,23 @@ static DWORD WINAPI WatcherThread(LPVOID) {
         DWORD now = GetTickCount();
         if (now - lastBeat >= 5000) {
             lastBeat = now;
-            LogFmt("STATS trackedRTs=%u offscreenDraws=%u worldHits=%u staleEvicted=%u "
-                   "copies=%u untrackedLogs=%d dumps=%u "
-                   "draws(DP=%u,DIP=%u,DPUP=%u,DIPUP=%u)",
+            LogFmt("STATS trackedRTs=%u offscreenDraws=%u realHits=%u copyHits=%u "
+                   "setTexHits=%u mismatches=%u staleEvicted=%u readbacks=%u copies=%u "
+                   "untrackedLogs=%d nonRtLogs=%d dumps=%u "
+                   "calls(SetTex=%u,DP=%u,DIP=%u,DPUP=%u,DIPUP=%u)",
                    g_trackedCount.load(std::memory_order_relaxed),
                    g_offscreenDraws.load(std::memory_order_relaxed),
-                   g_worldHits.load(std::memory_order_relaxed),
+                   g_realWorldHits.load(std::memory_order_relaxed),
+                   g_copyWorldHits.load(std::memory_order_relaxed),
+                   g_setTexHits.load(std::memory_order_relaxed),
+                   g_shadowMismatches.load(std::memory_order_relaxed),
                    g_staleEvicted.load(std::memory_order_relaxed),
+                   g_readbacks.load(std::memory_order_relaxed),
                    g_copiesTracked.load(std::memory_order_relaxed),
                    g_untrackedLogs.load(std::memory_order_relaxed),
+                   g_nonRtLogs.load(std::memory_order_relaxed),
                    g_dumpIdx.load(std::memory_order_relaxed),
+                   g_totalSetTex.load(std::memory_order_relaxed),
                    g_totalDP.load(std::memory_order_relaxed),
                    g_totalDIP.load(std::memory_order_relaxed),
                    g_totalDPUP.load(std::memory_order_relaxed),
@@ -1376,10 +1916,11 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
         DisableThreadLibraryCalls(hModule);
         InitializeCriticalSection(&g_logCs);
         InitializeCriticalSection(&g_stateCs);
-        g_tlsInReset = TlsAlloc();
-        g_tlsInSetRT = TlsAlloc();
-        g_tlsInDraw  = TlsAlloc();
-        g_tlsInCopy  = TlsAlloc();
+        g_tlsInReset  = TlsAlloc();
+        g_tlsInSetRT  = TlsAlloc();
+        g_tlsInSetTex = TlsAlloc();
+        g_tlsInDraw   = TlsAlloc();
+        g_tlsInCopy   = TlsAlloc();
         HANDLE hThread = CreateThread(nullptr, 0, WatcherThread, nullptr, 0, nullptr);
         if (hThread) CloseHandle(hThread);
     } else if (reason == DLL_PROCESS_DETACH) {
