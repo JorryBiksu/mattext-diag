@@ -1,15 +1,28 @@
-// 00_mattext_bypass.cpp
-// ASI plugin (Win32 / x86) yang BENAR-BENAR mem-bypass propershaders.asi
-// dengan memanggil pointer fungsi asli d3d9.dll secara langsung untuk render
-// MaterialText (baik saat baking ke RenderTarget offscreen maupun saat draw
+// 00_mattext_bypass_3.cpp
+// ASI plugin (Win32 / x86) yang mem-bypass propershaders.asi dengan aman
+// untuk render MaterialText (baik baking ke RenderTarget offscreen maupun draw
 // tekstur RenderTarget di dunia 3D), tanpa mematikan propershaders.asi di objek lain.
 //
-// PENTING: Beri nama file hasil compile "00_mattext_bypass.asi" agar di-load
-// SEBELUM propershaders.asi oleh ASI loader (urutan alfabetis), sehingga pointer
-// asli d3d9.dll bisa ditangkap sebelum vtable IDirect3DDevice9 di-hook.
+// PERBAIKAN CRASH d3d9.dll (+0x12a3dd / 0xC0000005 reading 0x250, EBX=dev):
+//   1. Tidak lagi memaksa g_realDevice = dev game secara buta saat memakai
+//      pointer vtable dari DUMMY_DEVICE. Jika dev game adalah COM wrapper
+//      (propershaders.asi / mod lain) atau subclass d3d9.dll yang berbeda
+//      (mis. MULTITHREADED / PUREDEVICE / SW_VP vs HAL), memanggil fungsi mentah
+//      d3d9.dll memakai pointer dev game akan crash di dalam d3d9.dll.
+//   2. Dummy device dibuat memakai AdapterOrdinal, DeviceType, dan BehaviorFlags
+//      persis dari dev->GetCreationParameters() melalui dev->GetDirect3D().
+//   3. Verifikasi ketat slot vtable inti (QI/AddRef/Release/TestCoop/Caps/dll.)
+//      antara dev game dan dummy device sebelum mengaktifkan REAL_D3D9.
+//      Bila tidak cocok / wrapper terdeteksi, otomatis fallback aman ke
+//      FALLBACK_CHAIN (tidak crash!).
+//   4. Diagnostic logging lengkap: early hook (IAT/Detour/CreateDevice), path
+//      d3d9.dll, BehaviorFlags, dump pemilik slot vtable, dan PRE_BYPASS log.
 //
-// Kompilasi (MinGW-w64 x86 / GitHub Actions - command sama seperti sebelumnya):
-//   i686-w64-mingw32-g++ -std=c++11 -shared -O2 -static -o 00_mattext_bypass.asi 00_mattext_bypass.cpp -ldxguid -Wl,--kill-at
+// PENTING: Beri nama file hasil compile "00_mattext_bypass.asi" agar di-load
+// SEBELUM propershaders.asi oleh ASI loader (urutan alfabetis).
+//
+// Kompilasi (MinGW-w64 x86 / GitHub Actions):
+//   i686-w64-mingw32-g++ -std=c++11 -shared -O2 -static -o 00_mattext_bypass.asi 00_mattext_bypass_3.cpp -ldxguid -luser32 -Wl,--kill-at
 
 #define _WIN32_WINNT 0x0501
 #define WIN32_LEAN_AND_MEAN
@@ -23,7 +36,19 @@
 // ---- VTable indices resmi Direct3D 9 ----
 static const int VTBL_ID3D9_CREATEDEVICE = 16;
 
+static const int VTBL_DEV_QI             = 0;
+static const int VTBL_DEV_ADDREF         = 1;
+static const int VTBL_DEV_RELEASE        = 2;
+static const int VTBL_DEV_TESTCOOP       = 3;
+static const int VTBL_DEV_GETAVAILMEM    = 4;
+static const int VTBL_DEV_GETD3D         = 6;
+static const int VTBL_DEV_GETCAPS        = 7;
+static const int VTBL_DEV_GETDISPMODE    = 8;
+static const int VTBL_DEV_GETCREATEPARAM = 9;
+static const int VTBL_DEV_GETSWAPCHAIN   = 14;
+static const int VTBL_DEV_GETNUMSWAP     = 15;
 static const int VTBL_DEV_RESET          = 16;
+static const int VTBL_DEV_GETBB          = 18;
 static const int VTBL_DEV_SETRT          = 37;
 static const int VTBL_DEV_SETRS          = 57;
 static const int VTBL_DEV_SETTEXTURE     = 65;
@@ -37,6 +62,14 @@ static const int VTBL_DEV_SETVDECL       = 87;
 static const int VTBL_DEV_SETFVF         = 89;
 static const int VTBL_DEV_SETVS          = 92;
 static const int VTBL_DEV_SETPS          = 107;
+
+static const int kVerifySlots[] = {
+    VTBL_DEV_QI, VTBL_DEV_ADDREF, VTBL_DEV_RELEASE,
+    VTBL_DEV_TESTCOOP, VTBL_DEV_GETAVAILMEM, VTBL_DEV_GETD3D,
+    VTBL_DEV_GETCAPS, VTBL_DEV_GETDISPMODE, VTBL_DEV_GETCREATEPARAM,
+    VTBL_DEV_GETSWAPCHAIN, VTBL_DEV_GETNUMSWAP, VTBL_DEV_GETBB
+};
+static const int kNumVerifySlots = (int)(sizeof(kVerifySlots) / sizeof(kVerifySlots[0]));
 
 typedef IDirect3D9*(WINAPI* Direct3DCreate9_t)(UINT SDKVersion);
 
@@ -88,6 +121,7 @@ struct Config {
     int enableHotkeys;          // F9=toggle ON/OFF, F10=ganti mode 1/2/3
     int beepOnHotkey;           // Bunyi beep kecil saat pencet F9/F10
 
+    int useRealD3D9;            // 1=pakai pointer asli d3d9.dll bila terverifikasi aman
     int bypassOffscreenRT;      // Bypass semua draw teks ke RT color pow2 (<=1024)
     int bypassWorldRT;          // Bypass draw di backbuffer yang memakai tex RenderTarget
     int bypassManagedQuad;      // Untuk mode 2: tex MANAGED prim=2,v=4
@@ -98,6 +132,7 @@ struct Config {
 
     int enableLog;
     int maxLogEntries;
+    int preLogCount;            // Log diagnostik SEBELUM eksekusi draw pertama
 };
 
 struct BypassSig {
@@ -126,11 +161,22 @@ static char g_logPath[MAX_PATH] = {0};
 static CRITICAL_SECTION g_logCs;
 static bool g_logCsInit = false;
 
+static char g_earlyLog[4096] = {0};
+static int  g_earlyLogLen = 0;
+static volatile LONG g_initFinished = 0;
+
 static HMODULE g_d3d9Mod = nullptr;
 static const char* g_captureSource = "NONE";
+static bool g_captureFromCreateDevice = false;
 
-// Pointer ASLI dari d3d9.dll (untuk bypass propershaders.asi)
-static IDirect3DDevice9* g_realDevice = nullptr;
+// Pointer ASLI dari d3d9.dll (HANYA dipakai bila g_realVerified == true)
+static IDirect3DDevice9*        g_realDevice = nullptr;
+static void*                    g_realRefSlots[kNumVerifySlots] = {0};
+static bool                     g_realRefSlotsValid = false;
+static bool                     g_realVerified = false;
+static bool                     g_realCaptured = false;
+static bool                     g_devIsPure = false;
+
 static Reset_t                  g_realReset  = nullptr;
 static SetRenderTarget_t        g_realSetRT  = nullptr;
 static SetRenderState_t         g_realSetRS  = nullptr;
@@ -141,7 +187,6 @@ static DrawPrimitive_t          g_realDP     = nullptr;
 static DrawIndexedPrimitive_t   g_realDIP    = nullptr;
 static DrawPrimitiveUP_t        g_realDPUP   = nullptr;
 static DrawIndexedPrimitiveUP_t g_realDIPUP  = nullptr;
-static bool g_realCaptured = false;
 
 // Chain asli (biasanya mengarah ke propershaders.asi)
 static Direct3DCreate9_t        g_origDirect3DCreate9 = nullptr;
@@ -178,8 +223,40 @@ static int g_vsCacheWriteIdx = 0;
 
 static volatile LONG g_inDrawHook = 0;
 static volatile LONG g_logCount = 0;
+static volatile LONG g_preLogDone = 0;
 static BypassSig g_seenSigs[64];
 static int g_numSeenSigs = 0;
+
+static void EarlyLog(const char* fmt, ...) {
+    if (g_logCsInit) EnterCriticalSection(&g_logCs);
+    if (g_earlyLogLen < (int)sizeof(g_earlyLog) - 4) {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        int n = std::snprintf(g_earlyLog + g_earlyLogLen,
+                              sizeof(g_earlyLog) - (size_t)g_earlyLogLen,
+                              "[%02u:%02u:%02u.%03u] [EARLY] ",
+                              st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
+        if (n > 0) {
+            g_earlyLogLen += n;
+            if (g_earlyLogLen >= (int)sizeof(g_earlyLog)) g_earlyLogLen = (int)sizeof(g_earlyLog) - 1;
+        }
+        va_list ap;
+        va_start(ap, fmt);
+        int m = std::vsnprintf(g_earlyLog + g_earlyLogLen,
+                               sizeof(g_earlyLog) - (size_t)g_earlyLogLen,
+                               fmt, ap);
+        va_end(ap);
+        if (m > 0) {
+            g_earlyLogLen += m;
+            if (g_earlyLogLen >= (int)sizeof(g_earlyLog)) g_earlyLogLen = (int)sizeof(g_earlyLog) - 1;
+        }
+        if (g_earlyLogLen < (int)sizeof(g_earlyLog) - 1) {
+            g_earlyLog[g_earlyLogLen++] = '\n';
+            g_earlyLog[g_earlyLogLen] = '\0';
+        }
+    }
+    if (g_logCsInit) LeaveCriticalSection(&g_logCs);
+}
 
 static void LogMsg(const char* fmt, ...) {
     if (!g_cfg.enableLog || !g_logPath[0]) return;
@@ -244,6 +321,43 @@ static void DescribeAddress(const void* addr, char* out, size_t outSize) {
         }
     }
     std::snprintf(out, outSize, "0x%p", addr);
+}
+
+static void DumpKeyVTableSlots(const char* tag, void** vtbl) {
+    if (!vtbl || !IsReadablePtr(vtbl, (VTBL_DEV_SETPS + 1) * sizeof(void*))) {
+        LogMsg("VTBL[%s]: tidak bisa dibaca (0x%p)", tag, vtbl);
+        return;
+    }
+    static const int kSlots[] = {
+        VTBL_DEV_QI, VTBL_DEV_TESTCOOP, VTBL_DEV_GETCAPS, VTBL_DEV_GETCREATEPARAM,
+        VTBL_DEV_RESET, VTBL_DEV_SETRT, VTBL_DEV_SETRS, VTBL_DEV_SETTSS,
+        VTBL_DEV_DP, VTBL_DEV_DIP, VTBL_DEV_DPUP, VTBL_DEV_DIPUP,
+        VTBL_DEV_SETVS, VTBL_DEV_SETPS
+    };
+    static const char* kNames[] = {
+        "QI", "TestCoop", "GetCaps", "GetCP",
+        "Reset", "SetRT", "SetRS", "SetTSS",
+        "DP", "DIP", "DPUP", "DIPUP",
+        "SetVS", "SetPS"
+    };
+    char line[512] = {0};
+    int pos = std::snprintf(line, sizeof(line), "VTBL[%s](0x%p):", tag, vtbl);
+    for (int i = 0; i < (int)(sizeof(kSlots) / sizeof(kSlots[0])); ++i) {
+        char d[96] = {0};
+        DescribeAddress(vtbl[kSlots[i]], d, sizeof(d));
+        int n = std::snprintf(line + pos, sizeof(line) - (size_t)pos, " %s=%s", kNames[i], d);
+        if (n <= 0 || pos + n >= (int)sizeof(line) - 1) {
+            LogMsg("%s", line);
+            pos = std::snprintf(line, sizeof(line), "VTBL[%s+]: %s=%s", tag, kNames[i], d);
+        } else {
+            pos += n;
+        }
+        if (i == 6) {
+            LogMsg("%s", line);
+            pos = std::snprintf(line, sizeof(line), "VTBL[%s+]:", tag);
+        }
+    }
+    if (pos > 0) LogMsg("%s", line);
 }
 
 static inline REFIID TextureIID() {
@@ -395,6 +509,7 @@ static void LoadConfig() {
     g_cfg.enableHotkeys           = IniInt("General", "EnableHotkeys", 1);
     g_cfg.beepOnHotkey            = IniInt("General", "BeepOnHotkey", 1);
 
+    g_cfg.useRealD3D9             = IniInt("Bypass", "UseRealD3D9", 1);
     g_cfg.bypassOffscreenRT       = IniInt("Bypass", "BypassOffscreenRT", 1);
     g_cfg.bypassWorldRT           = IniInt("Bypass", "BypassWorldRT", 1);
     g_cfg.bypassManagedQuad       = IniInt("Bypass", "BypassManagedQuad", 1);
@@ -405,36 +520,129 @@ static void LoadConfig() {
 
     g_cfg.enableLog               = IniInt("Log", "EnableLog", 1);
     g_cfg.maxLogEntries           = IniInt("Log", "MaxLogEntries", 40);
+    g_cfg.preLogCount             = IniInt("Log", "PreLogCount", 3);
 
     if (g_cfg.bypassMode < 1 || g_cfg.bypassMode > 3) g_cfg.bypassMode = 1;
 }
 
-// ---- Wrapper aman: panggil langsung d3d9.dll asli (bypass propershaders.asi) ----
-static inline IDirect3DDevice9* TargetDev(IDirect3DDevice9* self) {
-    return g_realDevice ? g_realDevice : self;
+// ---- Wrapper aman: panggil d3d9.dll asli HANYA bila useReal == true ----
+static inline IDirect3DDevice9* TargetDev(IDirect3DDevice9* self, bool* outUseReal) {
+    if (g_cfg.useRealD3D9 && g_realVerified && g_realDevice && g_realDIP &&
+        IsReadablePtr(g_realDevice, sizeof(void*))) {
+        *outUseReal = true;
+        return g_realDevice;
+    }
+    *outUseReal = false;
+    return self;
 }
 
-static inline void RealSetPS(IDirect3DDevice9* dev, IDirect3DPixelShader9* ps) {
-    if (g_realSetPS && dev == g_realDevice) g_realSetPS(dev, ps);
+static inline void SafeSetPS(IDirect3DDevice9* dev, bool useReal, IDirect3DPixelShader9* ps) {
+    if (useReal && g_realSetPS && dev == g_realDevice) g_realSetPS(dev, ps);
     else dev->SetPixelShader(ps);
 }
 
-static inline void RealSetVS(IDirect3DDevice9* dev, IDirect3DVertexShader9* vs) {
-    if (g_realSetVS && dev == g_realDevice) g_realSetVS(dev, vs);
+static inline void SafeSetVS(IDirect3DDevice9* dev, bool useReal, IDirect3DVertexShader9* vs) {
+    if (useReal && g_realSetVS && dev == g_realDevice) g_realSetVS(dev, vs);
     else dev->SetVertexShader(vs);
 }
 
-static inline void RealSetRS(IDirect3DDevice9* dev, D3DRENDERSTATETYPE s, DWORD v) {
-    if (g_realSetRS && dev == g_realDevice) g_realSetRS(dev, s, v);
+static inline void SafeSetRS(IDirect3DDevice9* dev, bool useReal, D3DRENDERSTATETYPE s, DWORD v) {
+    if (useReal && g_realSetRS && dev == g_realDevice) g_realSetRS(dev, s, v);
     else dev->SetRenderState(s, v);
 }
 
-static inline void RealSetTSS(IDirect3DDevice9* dev, DWORD stg, D3DTEXTURESTAGESTATETYPE t, DWORD v) {
-    if (g_realSetTSS && dev == g_realDevice) g_realSetTSS(dev, stg, t, v);
+static inline void SafeSetTSS(IDirect3DDevice9* dev, bool useReal, DWORD stg, D3DTEXTURESTAGESTATETYPE t, DWORD v) {
+    if (useReal && g_realSetTSS && dev == g_realDevice) g_realSetTSS(dev, stg, t, v);
     else dev->SetTextureStageState(stg, t, v);
 }
 
-static bool CaptureRealDeviceVTable(IDirect3DDevice9* dev, const char* sourceTag) {
+static void ResetRealPointers() {
+    g_realDevice = nullptr;
+    g_realVerified = false;
+    g_realCaptured = false;
+    g_realReset = nullptr;
+    g_realSetRT = nullptr;
+    g_realSetRS = nullptr;
+    g_realSetTSS = nullptr;
+    g_realSetVS = nullptr;
+    g_realSetPS = nullptr;
+    g_realDP = nullptr;
+    g_realDIP = nullptr;
+    g_realDPUP = nullptr;
+    g_realDIPUP = nullptr;
+    std::memset(g_realRefSlots, 0, sizeof(g_realRefSlots));
+    g_realRefSlotsValid = false;
+    g_captureFromCreateDevice = false;
+    g_captureSource = "NONE";
+}
+
+// Verifikasi apakah devVtbl cocok dengan array compact refSlots (kNumVerifySlots elemen)
+static bool VerifyAgainstRefSlots(
+    void** devVtbl, void* const* refSlots,
+    int* outInD3D9, int* outMatch, int* outMismatchInD3D9
+) {
+    int inD3D9 = 0, match = 0, mismatchInD3D9 = 0;
+    if (!g_d3d9Mod) g_d3d9Mod = GetModuleHandleA("d3d9.dll");
+    if (!g_d3d9Mod || !refSlots || !IsReadablePtr(devVtbl, (VTBL_DEV_SETPS + 1) * sizeof(void*))) {
+        if (outInD3D9) *outInD3D9 = 0;
+        if (outMatch) *outMatch = 0;
+        if (outMismatchInD3D9) *outMismatchInD3D9 = 0;
+        return false;
+    }
+
+    for (int i = 0; i < kNumVerifySlots; ++i) {
+        int s = kVerifySlots[i];
+        void* dFn = devVtbl[s];
+        void* rFn = refSlots[i];
+        if (IsInModule(dFn, g_d3d9Mod)) {
+            inD3D9++;
+            if (dFn == rFn) match++;
+            else mismatchInD3D9++;
+        }
+    }
+    if (outInD3D9) *outInD3D9 = inD3D9;
+    if (outMatch) *outMatch = match;
+    if (outMismatchInD3D9) *outMismatchInD3D9 = mismatchInD3D9;
+    return (inD3D9 >= 6 && match >= 6 && mismatchInD3D9 == 0);
+}
+
+// Verifikasi apakah devVtbl adalah object concrete d3d9.dll yang SAMA dengan refVtbl (vtable penuh)
+static bool VerifyVTableCompatibility(
+    void** devVtbl, void** refVtbl,
+    int* outInD3D9, int* outMatch, int* outMismatchInD3D9
+) {
+    if (!IsReadablePtr(refVtbl, (VTBL_DEV_SETPS + 1) * sizeof(void*))) {
+        if (outInD3D9) *outInD3D9 = 0;
+        if (outMatch) *outMatch = 0;
+        if (outMismatchInD3D9) *outMismatchInD3D9 = 0;
+        return false;
+    }
+    void* compact[kNumVerifySlots];
+    for (int i = 0; i < kNumVerifySlots; ++i) compact[i] = refVtbl[kVerifySlots[i]];
+    return VerifyAgainstRefSlots(devVtbl, compact, outInD3D9, outMatch, outMismatchInD3D9);
+}
+
+static void StoreRealFunctionsFromVTables(void** devVtbl, void** refVtbl) {
+    // Jika slot devVtbl sendiri masih milik d3d9.dll (tidak di-hook), pakai slot devVtbl.
+    // Jika sudah di-hook oleh propershaders.asi, pakai slot refVtbl yang terverifikasi.
+    auto pick = [&](int idx) -> void* {
+        if (devVtbl && IsInModule(devVtbl[idx], g_d3d9Mod)) return devVtbl[idx];
+        if (refVtbl && IsInModule(refVtbl[idx], g_d3d9Mod)) return refVtbl[idx];
+        return nullptr;
+    };
+    g_realReset  = (Reset_t)pick(VTBL_DEV_RESET);
+    g_realSetRT  = (SetRenderTarget_t)pick(VTBL_DEV_SETRT);
+    g_realSetRS  = (SetRenderState_t)pick(VTBL_DEV_SETRS);
+    g_realSetTSS = (SetTextureStageState_t)pick(VTBL_DEV_SETTSS);
+    g_realSetVS  = (SetVertexShader_t)pick(VTBL_DEV_SETVS);
+    g_realSetPS  = (SetPixelShader_t)pick(VTBL_DEV_SETPS);
+    g_realDP     = (DrawPrimitive_t)pick(VTBL_DEV_DP);
+    g_realDIP    = (DrawIndexedPrimitive_t)pick(VTBL_DEV_DIP);
+    g_realDPUP   = (DrawPrimitiveUP_t)pick(VTBL_DEV_DPUP);
+    g_realDIPUP  = (DrawIndexedPrimitiveUP_t)pick(VTBL_DEV_DIPUP);
+}
+
+static bool CaptureRealDeviceVTable(IDirect3DDevice9* dev, const char* sourceTag, bool fromCreateDevice) {
     if (!dev || !IsReadablePtr(dev, sizeof(void*))) return false;
     void** vtbl = *(void***)dev;
     if (!IsReadablePtr(vtbl, (VTBL_DEV_SETPS + 1) * sizeof(void*))) return false;
@@ -442,94 +650,165 @@ static bool CaptureRealDeviceVTable(IDirect3DDevice9* dev, const char* sourceTag
     if (!g_d3d9Mod) g_d3d9Mod = GetModuleHandleA("d3d9.dll");
     if (!g_d3d9Mod) return false;
 
-    void* pDIP = vtbl[VTBL_DEV_DIP];
-    if (!IsInModule(pDIP, g_d3d9Mod)) {
+    // Cek slot DIP + minimal 6 slot inti harus benar-benar milik d3d9.dll
+    int coreInD3D9 = 0;
+    for (int i = 0; i < kNumVerifySlots; ++i) {
+        if (IsInModule(vtbl[kVerifySlots[i]], g_d3d9Mod)) coreInD3D9++;
+    }
+    if (!IsInModule(vtbl[VTBL_DEV_DIP], g_d3d9Mod) || coreInD3D9 < 6) {
+        EarlyLog("CaptureReal(%s) ditolak: dev=0x%p DIP_in_d3d9=%d coreInD3D9=%d",
+                 sourceTag, dev, IsInModule(vtbl[VTBL_DEV_DIP], g_d3d9Mod) ? 1 : 0, coreInD3D9);
         return false;
     }
 
     g_realDevice = dev;
-    g_realReset  = (Reset_t)vtbl[VTBL_DEV_RESET];
-    g_realSetRT  = (SetRenderTarget_t)vtbl[VTBL_DEV_SETRT];
-    g_realSetRS  = (SetRenderState_t)vtbl[VTBL_DEV_SETRS];
-    g_realSetTSS = (SetTextureStageState_t)vtbl[VTBL_DEV_SETTSS];
-    g_realSetVS  = (SetVertexShader_t)vtbl[VTBL_DEV_SETVS];
-    g_realSetPS  = (SetPixelShader_t)vtbl[VTBL_DEV_SETPS];
-    g_realDP     = (DrawPrimitive_t)vtbl[VTBL_DEV_DP];
-    g_realDIP    = (DrawIndexedPrimitive_t)vtbl[VTBL_DEV_DIP];
-    g_realDPUP   = (DrawPrimitiveUP_t)vtbl[VTBL_DEV_DPUP];
-    g_realDIPUP  = (DrawIndexedPrimitiveUP_t)vtbl[VTBL_DEV_DIPUP];
-
-    // Validasi setiap setter masih milik d3d9.dll
-    if (!IsInModule((void*)g_realSetRS, g_d3d9Mod))  g_realSetRS = nullptr;
-    if (!IsInModule((void*)g_realSetTSS, g_d3d9Mod)) g_realSetTSS = nullptr;
-    if (!IsInModule((void*)g_realSetVS, g_d3d9Mod))  g_realSetVS = nullptr;
-    if (!IsInModule((void*)g_realSetPS, g_d3d9Mod))  g_realSetPS = nullptr;
-    if (!IsInModule((void*)g_realDP, g_d3d9Mod))     g_realDP = nullptr;
-    if (!IsInModule((void*)g_realDPUP, g_d3d9Mod))   g_realDPUP = nullptr;
-    if (!IsInModule((void*)g_realDIPUP, g_d3d9Mod))  g_realDIPUP = nullptr;
-
+    StoreRealFunctionsFromVTables(vtbl, vtbl);
+    for (int i = 0; i < kNumVerifySlots; ++i) {
+        g_realRefSlots[i] = vtbl[kVerifySlots[i]];
+    }
+    g_realRefSlotsValid = true;
     g_captureSource = sourceTag;
+    g_captureFromCreateDevice = fromCreateDevice;
     g_realCaptured = true;
-    return true;
+    g_realVerified = (g_realDIP != nullptr);
+    EarlyLog("CaptureReal(%s) OK: dev=0x%p vtbl=0x%p DIP=0x%p coreInD3D9=%d",
+             sourceTag, dev, vtbl, (void*)g_realDIP, coreInD3D9);
+    return g_realVerified;
 }
 
-static void CaptureFromDummyDevice() {
-    if (g_realCaptured) return;
+static bool CaptureAndVerifyFromDummyDevice(IDirect3DDevice9* gameDev) {
+    if (!gameDev || !IsReadablePtr(gameDev, sizeof(void*))) return false;
     if (!g_d3d9Mod) g_d3d9Mod = GetModuleHandleA("d3d9.dll");
-    if (!g_d3d9Mod) return;
+    if (!g_d3d9Mod) return false;
 
-    Direct3DCreate9_t fnCreate = g_origDirect3DCreate9;
-    if (!fnCreate) fnCreate = (Direct3DCreate9_t)GetProcAddress(g_d3d9Mod, "Direct3DCreate9");
-    if (!fnCreate) return;
+    void** devVtbl = *(void***)gameDev;
+    if (!IsReadablePtr(devVtbl, (VTBL_DEV_SETPS + 1) * sizeof(void*))) return false;
 
+    // 1. Cek cepat: apakah dev game ini sendiri adalah COM wrapper (bukan d3d9.dll)?
+    int devCoreInD3D9 = 0;
+    for (int i = 0; i < kNumVerifySlots; ++i) {
+        if (IsInModule(devVtbl[kVerifySlots[i]], g_d3d9Mod)) devCoreInD3D9++;
+    }
+    if (devCoreInD3D9 < 6) {
+        LogMsg("WARN: dev=0x%p tampak sebagai COM WRAPPER (coreInD3D9=%d/%d). Pointer DUMMY_DEVICE TIDAK dipakai demi mencegah crash!",
+               gameDev, devCoreInD3D9, kNumVerifySlots);
+        return false;
+    }
+
+    // 2. Ambil creation parameters asli gameDev agar kelas internal d3d9.dll identik
+    D3DDEVICE_CREATION_PARAMETERS cp;
+    std::memset(&cp, 0, sizeof(cp));
+    cp.AdapterOrdinal = D3DADAPTER_DEFAULT;
+    cp.DeviceType = D3DDEVTYPE_HAL;
+    cp.BehaviorFlags = D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE;
+
+    HRESULT hrCP = gameDev->GetCreationParameters(&cp);
+    if (SUCCEEDED(hrCP)) {
+        g_devIsPure = ((cp.BehaviorFlags & D3DCREATE_PUREDEVICE) != 0);
+        LogMsg("INFO: CreationParams adapter=%u devType=%d flags=0x%lX (pure=%d mt=%d swVP=%d hwVP=%d mixVP=%d fpu=%d)",
+               cp.AdapterOrdinal, (int)cp.DeviceType, (unsigned long)cp.BehaviorFlags,
+               (cp.BehaviorFlags & D3DCREATE_PUREDEVICE) ? 1 : 0,
+               (cp.BehaviorFlags & D3DCREATE_MULTITHREADED) ? 1 : 0,
+               (cp.BehaviorFlags & D3DCREATE_SOFTWARE_VERTEXPROCESSING) ? 1 : 0,
+               (cp.BehaviorFlags & D3DCREATE_HARDWARE_VERTEXPROCESSING) ? 1 : 0,
+               (cp.BehaviorFlags & D3DCREATE_MIXED_VERTEXPROCESSING) ? 1 : 0,
+               (cp.BehaviorFlags & D3DCREATE_FPU_PRESERVE) ? 1 : 0);
+    } else {
+        LogMsg("WARN: GetCreationParameters gagal hr=0x%08lX", (unsigned long)hrCP);
+        return false;
+    }
+
+    if (g_devIsPure) {
+        LogMsg("WARN: Device PUREDEVICE terdeteksi! GetRenderState/GetPixelShader tidak aman -> gunakan FALLBACK_CHAIN.");
+        return false;
+    }
+
+    // Gunakan IDirect3D9 milik device game sendiri bila bisa
+    IDirect3D9* d3d = nullptr;
+    bool needReleaseD3D = false;
+    if (SUCCEEDED(gameDev->GetDirect3D(&d3d)) && d3d) {
+        needReleaseD3D = true;
+    } else {
+        Direct3DCreate9_t fnCreate = g_origDirect3DCreate9;
+        if (!fnCreate) fnCreate = (Direct3DCreate9_t)GetProcAddress(g_d3d9Mod, "Direct3DCreate9");
+        if (!fnCreate) return false;
+        d3d = fnCreate(D3D_SDK_VERSION);
+        needReleaseD3D = (d3d != nullptr);
+    }
+    if (!d3d) {
+        LogMsg("WARN: IDirect3D9 gagal didapat untuk dummy probe.");
+        return false;
+    }
+
+    // Pastikan kita pakai fungsi CreateDevice asli bila vtable d3d sudah kita hook
     HWND hwnd = CreateWindowExA(0, "STATIC", "d3d9probe", WS_POPUP, 0, 0, 1, 1,
                                 nullptr, nullptr, GetModuleHandleA(nullptr), nullptr);
-    if (!hwnd) return;
-
-    IDirect3D9* d3d = fnCreate(D3D_SDK_VERSION);
-    if (d3d) {
-        D3DPRESENT_PARAMETERS pp;
-        std::memset(&pp, 0, sizeof(pp));
-        pp.Windowed = TRUE;
-        pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
-        pp.hDeviceWindow = hwnd;
-        pp.BackBufferWidth = 1;
-        pp.BackBufferHeight = 1;
-        pp.BackBufferFormat = D3DFMT_UNKNOWN;
-
-        IDirect3DDevice9* dummy = nullptr;
-        HRESULT hr = d3d->CreateDevice(
-            D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd,
-            D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_FPU_PRESERVE,
-            &pp, &dummy);
-        if (FAILED(hr) || !dummy) {
-            hr = d3d->CreateDevice(
-                D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, hwnd,
-                D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_DISABLE_DRIVER_MANAGEMENT | D3DCREATE_FPU_PRESERVE,
-                &pp, &dummy);
-        }
-        if (SUCCEEDED(hr) && dummy) {
-            void** vtbl = *(void***)dummy;
-            if (IsReadablePtr(vtbl, (VTBL_DEV_SETPS + 1) * sizeof(void*)) &&
-                IsInModule(vtbl[VTBL_DEV_DIP], g_d3d9Mod)) {
-                g_realReset  = IsInModule(vtbl[VTBL_DEV_RESET], g_d3d9Mod) ? (Reset_t)vtbl[VTBL_DEV_RESET] : nullptr;
-                g_realSetRT  = IsInModule(vtbl[VTBL_DEV_SETRT], g_d3d9Mod) ? (SetRenderTarget_t)vtbl[VTBL_DEV_SETRT] : nullptr;
-                g_realSetRS  = IsInModule(vtbl[VTBL_DEV_SETRS], g_d3d9Mod) ? (SetRenderState_t)vtbl[VTBL_DEV_SETRS] : nullptr;
-                g_realSetTSS = IsInModule(vtbl[VTBL_DEV_SETTSS], g_d3d9Mod) ? (SetTextureStageState_t)vtbl[VTBL_DEV_SETTSS] : nullptr;
-                g_realSetVS  = IsInModule(vtbl[VTBL_DEV_SETVS], g_d3d9Mod) ? (SetVertexShader_t)vtbl[VTBL_DEV_SETVS] : nullptr;
-                g_realSetPS  = IsInModule(vtbl[VTBL_DEV_SETPS], g_d3d9Mod) ? (SetPixelShader_t)vtbl[VTBL_DEV_SETPS] : nullptr;
-                g_realDP     = IsInModule(vtbl[VTBL_DEV_DP], g_d3d9Mod) ? (DrawPrimitive_t)vtbl[VTBL_DEV_DP] : nullptr;
-                g_realDIP    = (DrawIndexedPrimitive_t)vtbl[VTBL_DEV_DIP];
-                g_realDPUP   = IsInModule(vtbl[VTBL_DEV_DPUP], g_d3d9Mod) ? (DrawPrimitiveUP_t)vtbl[VTBL_DEV_DPUP] : nullptr;
-                g_realDIPUP  = IsInModule(vtbl[VTBL_DEV_DIPUP], g_d3d9Mod) ? (DrawIndexedPrimitiveUP_t)vtbl[VTBL_DEV_DIPUP] : nullptr;
-                g_captureSource = "DUMMY_DEVICE";
-                g_realCaptured = true;
-            }
-            dummy->Release();
-        }
-        d3d->Release();
+    if (!hwnd) {
+        if (needReleaseD3D) d3d->Release();
+        return false;
     }
+
+    const DWORD validMask = D3DCREATE_FPU_PRESERVE | D3DCREATE_MULTITHREADED |
+                            D3DCREATE_PUREDEVICE | D3DCREATE_SOFTWARE_VERTEXPROCESSING |
+                            D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_MIXED_VERTEXPROCESSING |
+                            D3DCREATE_DISABLE_DRIVER_MANAGEMENT | D3DCREATE_NOWINDOWCHANGES;
+    DWORD createFlags = (cp.BehaviorFlags & validMask);
+    if (!(createFlags & (D3DCREATE_SOFTWARE_VERTEXPROCESSING |
+                         D3DCREATE_HARDWARE_VERTEXPROCESSING |
+                         D3DCREATE_MIXED_VERTEXPROCESSING))) {
+        createFlags |= D3DCREATE_HARDWARE_VERTEXPROCESSING;
+    }
+
+    D3DPRESENT_PARAMETERS pp;
+    std::memset(&pp, 0, sizeof(pp));
+    pp.Windowed = TRUE;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.hDeviceWindow = hwnd;
+    pp.BackBufferWidth = 1;
+    pp.BackBufferHeight = 1;
+    pp.BackBufferFormat = D3DFMT_UNKNOWN;
+
+    IDirect3DDevice9* dummy = nullptr;
+    HRESULT hr = D3DERR_INVALIDCALL;
+    if (g_origCreateDevice && *(void***)d3d == g_hookedID3D9Vtbl) {
+        hr = g_origCreateDevice(d3d, cp.AdapterOrdinal, cp.DeviceType, hwnd, createFlags, &pp, &dummy);
+    } else {
+        hr = d3d->CreateDevice(cp.AdapterOrdinal, cp.DeviceType, hwnd, createFlags, &pp, &dummy);
+    }
+
+    bool verified = false;
+    if (SUCCEEDED(hr) && dummy) {
+        void** dummyVtbl = *(void***)dummy;
+        int inD3D9 = 0, match = 0, mismatchInD3D9 = 0;
+        if (VerifyVTableCompatibility(devVtbl, dummyVtbl, &inD3D9, &match, &mismatchInD3D9) &&
+            IsInModule(dummyVtbl[VTBL_DEV_DIP], g_d3d9Mod)) {
+            g_realDevice = gameDev;
+            StoreRealFunctionsFromVTables(devVtbl, dummyVtbl);
+            for (int i = 0; i < kNumVerifySlots; ++i) {
+                g_realRefSlots[i] = dummyVtbl[kVerifySlots[i]];
+            }
+            g_realRefSlotsValid = true;
+            g_captureSource = "DUMMY_VERIFIED";
+            g_captureFromCreateDevice = false;
+            g_realCaptured = true;
+            g_realVerified = (g_realDIP != nullptr);
+            verified = g_realVerified;
+            LogMsg("OK: Dummy probe COCOK dengan dev game! (inD3D9=%d match=%d mismatch=%d flags=0x%lX)",
+                   inD3D9, match, mismatchInD3D9, (unsigned long)createFlags);
+        } else {
+            LogMsg("WARN: Dummy probe TIDAK COCOK dengan dev game! (inD3D9=%d match=%d mismatch=%d flags=0x%lX) -> FALLBACK_CHAIN aman",
+                   inD3D9, match, mismatchInD3D9, (unsigned long)createFlags);
+            DumpKeyVTableSlots("DUMMY", dummyVtbl);
+        }
+        dummy->Release();
+    } else {
+        LogMsg("WARN: CreateDevice dummy probe gagal hr=0x%08lX flags=0x%lX -> FALLBACK_CHAIN aman",
+               (unsigned long)hr, (unsigned long)createFlags);
+    }
+
     DestroyWindow(hwnd);
+    if (needReleaseD3D) d3d->Release();
+    return verified;
 }
 
 static void RefreshBackBufferInfo(IDirect3DDevice9* dev) {
@@ -560,7 +839,7 @@ static BYTE ClassifyDraw(
     *outHasTex = false;
     std::memset(outTD, 0, sizeof(*outTD));
 
-    if (!g_cfg.enabled) return 0;
+    if (!g_cfg.enabled || g_devIsPure) return 0;
 
     int mode = g_cfg.bypassMode;
     if (mode == 3) return 4; // Global bypass test (F10)
@@ -569,7 +848,6 @@ static BYTE ClassifyDraw(
 
     bool offscreenRT = (g_curRT0OffscreenColor != 0);
 
-    // Ambil texture stage 0
     IDirect3DBaseTexture9* baseTex = nullptr;
     if (FAILED(dev->GetTexture(0, &baseTex)) || !baseTex) return 0;
     if (baseTex->GetType() != D3DRTYPE_TEXTURE) {
@@ -588,14 +866,12 @@ static BYTE ClassifyDraw(
     if (FAILED(hrDesc)) return 0;
     *outHasTex = true;
 
-    // 1. Offscreen MaterialText baking pass (ID3DXFont / ID3DXSprite ke RT pow2)
     if (offscreenRT && g_cfg.bypassOffscreenRT) {
         if (IsColorTexFmt(outTD->Format)) {
             return 1;
         }
     }
 
-    // 2. World pass yang memakai tekstur RenderTarget (SA-MP / open.mp MaterialText)
     if (!offscreenRT && g_cfg.bypassWorldRT) {
         bool isRT = ((outTD->Usage & D3DUSAGE_RENDERTARGET) != 0) || IsTrackedRTTex(texPtr);
         if (isRT && IsWorldRTTexDesc(*outTD)) {
@@ -603,7 +879,6 @@ static BYTE ClassifyDraw(
         }
     }
 
-    // 3. Mode 2: tambahkan quad MANAGED kecil/sedang (termasuk pola 128x16 di log sebelumnya)
     if (mode == 2 && !offscreenRT && g_cfg.bypassManagedQuad) {
         if (outTD->Pool == D3DPOOL_MANAGED && outTD->Usage == 0 &&
             (outTD->Format == D3DFMT_A8R8G8B8 || outTD->Format == D3DFMT_X8R8G8B8) &&
@@ -617,7 +892,7 @@ static BYTE ClassifyDraw(
     return 0;
 }
 
-// ---- Eksekusi bypass langsung ke d3d9.dll + state bersih + restore utuh ----
+// ---- Eksekusi bypass + state bersih + restore utuh ----
 struct SavedState {
     IDirect3DPixelShader9* ps;
     IDirect3DVertexShader9* vs;
@@ -632,7 +907,28 @@ struct SavedState {
     DWORD cull, lit, cw, z, fog;
 };
 
-static void ApplyBypassState(IDirect3DDevice9* dev, BYTE reason, SavedState* st) {
+static void PreLogBypass(
+    BYTE kind, BYTE reason, IDirect3DDevice9* self, IDirect3DDevice9* dev,
+    bool useReal, const D3DSURFACE_DESC& td, bool hasTex, UINT primCount, UINT numVertices
+) {
+    if (!g_cfg.enableLog || g_preLogDone >= g_cfg.preLogCount) return;
+    InterlockedIncrement(&g_preLogDone);
+    static const char* kKind[] = {"?", "DIP", "DP", "DPUP", "DIPUP"};
+    static const char* kReason[] = {"?", "OFFSCREEN_RT", "WORLD_RT", "MANAGED_QUAD", "GLOBAL"};
+    LogMsg("PRE_BYPASS[%s] %s self=0x%p dev=0x%p via=%s tex=%ux%u(f=%d,p=%d,u=%lu) RT=%ux%u(f=%d) prim=%u,v=%u",
+           kKind[kind <= 4 ? kind : 0],
+           kReason[reason <= 4 ? reason : 0],
+           self, dev,
+           useReal ? "REAL_D3D9" : "FALLBACK_CHAIN",
+           hasTex ? td.Width : 0, hasTex ? td.Height : 0,
+           hasTex ? (int)td.Format : -1, hasTex ? (int)td.Pool : -1,
+           hasTex ? (unsigned long)td.Usage : 0UL,
+           g_curRTW ? g_curRTW : g_bbW, g_curRTH ? g_curRTH : g_bbH,
+           g_curRTW ? g_curRTFmt : (int)g_bbFmt,
+           primCount, numVertices);
+}
+
+static void ApplyBypassState(IDirect3DDevice9* dev, bool useReal, BYTE reason, SavedState* st) {
     std::memset(st, 0, sizeof(*st));
     dev->GetPixelShader(&st->ps);
     dev->GetVertexShader(&st->vs);
@@ -659,31 +955,26 @@ static void ApplyBypassState(IDirect3DDevice9* dev, BYTE reason, SavedState* st)
     dev->GetRenderState(D3DRS_ZENABLE, &st->z);
     dev->GetRenderState(D3DRS_FOGENABLE, &st->fog);
 
-    // Matikan Pixel Shader langsung via d3d9.dll
-    if (st->ps) RealSetPS(dev, nullptr);
+    if (st->ps) SafeSetPS(dev, useReal, nullptr);
 
-    // Penanganan Vertex Shader
     if (st->vs) {
         if (g_cfg.disableVertexShaderMode == 1 ||
             (g_cfg.disableVertexShaderMode == 2 && st->vsMajor >= 3)) {
             st->disableVS = true;
-            RealSetVS(dev, nullptr);
+            SafeSetVS(dev, useReal, nullptr);
         }
     }
 
-    // Pipeline fixed-function bersih
-    RealSetTSS(dev, 0, D3DTSS_COLOROP, D3DTOP_MODULATE);
-    RealSetTSS(dev, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-    RealSetTSS(dev, 0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
-    RealSetTSS(dev, 0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
-    RealSetTSS(dev, 0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
-    RealSetTSS(dev, 0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
-    RealSetTSS(dev, 1, D3DTSS_COLOROP, D3DTOP_DISABLE);
-    RealSetTSS(dev, 1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    SafeSetTSS(dev, useReal, 0, D3DTSS_COLOROP, D3DTOP_MODULATE);
+    SafeSetTSS(dev, useReal, 0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    SafeSetTSS(dev, useReal, 0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    SafeSetTSS(dev, useReal, 0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+    SafeSetTSS(dev, useReal, 0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    SafeSetTSS(dev, useReal, 0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+    SafeSetTSS(dev, useReal, 1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    SafeSetTSS(dev, useReal, 1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
 
     if (reason == 1) {
-        // Offscreen MaterialText baking (ID3DXSprite / font glyph):
-        // tanpa AlphaTest, AlphaBlend normal, tanpa culling/depth/lighting
         st->fixAT = true;
         st->fixAB = true;
         st->fixCull = true;
@@ -691,60 +982,58 @@ static void ApplyBypassState(IDirect3DDevice9* dev, BYTE reason, SavedState* st)
         st->fixCW = (g_cfg.fixColorWrite != 0);
         st->fixZ = true;
         st->fixFog = true;
-        RealSetRS(dev, D3DRS_ALPHATESTENABLE, FALSE);
-        RealSetRS(dev, D3DRS_ALPHABLENDENABLE, TRUE);
-        RealSetRS(dev, D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
-        RealSetRS(dev, D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
-        RealSetRS(dev, D3DRS_CULLMODE, D3DCULL_NONE);
-        RealSetRS(dev, D3DRS_LIGHTING, FALSE);
-        RealSetRS(dev, D3DRS_ZENABLE, FALSE);
-        RealSetRS(dev, D3DRS_FOGENABLE, FALSE);
-        if (st->fixCW) RealSetRS(dev, D3DRS_COLORWRITEENABLE, 0xF);
+        SafeSetRS(dev, useReal, D3DRS_ALPHATESTENABLE, FALSE);
+        SafeSetRS(dev, useReal, D3DRS_ALPHABLENDENABLE, TRUE);
+        SafeSetRS(dev, useReal, D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+        SafeSetRS(dev, useReal, D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+        SafeSetRS(dev, useReal, D3DRS_CULLMODE, D3DCULL_NONE);
+        SafeSetRS(dev, useReal, D3DRS_LIGHTING, FALSE);
+        SafeSetRS(dev, useReal, D3DRS_ZENABLE, FALSE);
+        SafeSetRS(dev, useReal, D3DRS_FOGENABLE, FALSE);
+        if (st->fixCW) SafeSetRS(dev, useReal, D3DRS_COLORWRITEENABLE, 0xF);
     } else if (reason == 2 || reason == 3) {
-        // World pass MaterialText RT (atau Mode 2 managed quad)
         st->fixAB = true;
         st->fixCW = (g_cfg.fixColorWrite != 0);
-        RealSetRS(dev, D3DRS_ALPHABLENDENABLE, TRUE);
-        RealSetRS(dev, D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
-        RealSetRS(dev, D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+        SafeSetRS(dev, useReal, D3DRS_ALPHABLENDENABLE, TRUE);
+        SafeSetRS(dev, useReal, D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+        SafeSetRS(dev, useReal, D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
         if (g_cfg.fixWorldAlphaRef && st->at && st->afunc == D3DCMP_GREATER &&
             (int)st->aref > g_cfg.targetAlphaRef) {
             st->fixAT = true;
-            RealSetRS(dev, D3DRS_ALPHAREF, (DWORD)g_cfg.targetAlphaRef);
+            SafeSetRS(dev, useReal, D3DRS_ALPHAREF, (DWORD)g_cfg.targetAlphaRef);
         }
-        if (st->fixCW) RealSetRS(dev, D3DRS_COLORWRITEENABLE, 0xF);
+        if (st->fixCW) SafeSetRS(dev, useReal, D3DRS_COLORWRITEENABLE, 0xF);
     }
-    // reason == 4 (Global Mode 3): cukup bypass PS/VS(3.0+)/TSS0/TSS1
 }
 
-static void RestoreBypassState(IDirect3DDevice9* dev, SavedState* st) {
-    if (st->ps) RealSetPS(dev, st->ps);
-    if (st->disableVS && st->vs) RealSetVS(dev, st->vs);
+static void RestoreBypassState(IDirect3DDevice9* dev, bool useReal, SavedState* st) {
+    if (st->ps) SafeSetPS(dev, useReal, st->ps);
+    if (st->disableVS && st->vs) SafeSetVS(dev, useReal, st->vs);
 
-    RealSetTSS(dev, 0, D3DTSS_COLOROP, st->cop0);
-    RealSetTSS(dev, 0, D3DTSS_COLORARG1, st->ca1_0);
-    RealSetTSS(dev, 0, D3DTSS_COLORARG2, st->ca2_0);
-    RealSetTSS(dev, 0, D3DTSS_ALPHAOP, st->aop0);
-    RealSetTSS(dev, 0, D3DTSS_ALPHAARG1, st->aa1_0);
-    RealSetTSS(dev, 0, D3DTSS_ALPHAARG2, st->aa2_0);
-    RealSetTSS(dev, 1, D3DTSS_COLOROP, st->cop1);
-    RealSetTSS(dev, 1, D3DTSS_ALPHAOP, st->aop1);
+    SafeSetTSS(dev, useReal, 0, D3DTSS_COLOROP, st->cop0);
+    SafeSetTSS(dev, useReal, 0, D3DTSS_COLORARG1, st->ca1_0);
+    SafeSetTSS(dev, useReal, 0, D3DTSS_COLORARG2, st->ca2_0);
+    SafeSetTSS(dev, useReal, 0, D3DTSS_ALPHAOP, st->aop0);
+    SafeSetTSS(dev, useReal, 0, D3DTSS_ALPHAARG1, st->aa1_0);
+    SafeSetTSS(dev, useReal, 0, D3DTSS_ALPHAARG2, st->aa2_0);
+    SafeSetTSS(dev, useReal, 1, D3DTSS_COLOROP, st->cop1);
+    SafeSetTSS(dev, useReal, 1, D3DTSS_ALPHAOP, st->aop1);
 
     if (st->fixAT) {
-        RealSetRS(dev, D3DRS_ALPHATESTENABLE, st->at);
-        RealSetRS(dev, D3DRS_ALPHAREF, st->aref);
-        RealSetRS(dev, D3DRS_ALPHAFUNC, st->afunc);
+        SafeSetRS(dev, useReal, D3DRS_ALPHATESTENABLE, st->at);
+        SafeSetRS(dev, useReal, D3DRS_ALPHAREF, st->aref);
+        SafeSetRS(dev, useReal, D3DRS_ALPHAFUNC, st->afunc);
     }
     if (st->fixAB) {
-        RealSetRS(dev, D3DRS_ALPHABLENDENABLE, st->ab);
-        RealSetRS(dev, D3DRS_SRCBLEND, st->sb);
-        RealSetRS(dev, D3DRS_DESTBLEND, st->db);
+        SafeSetRS(dev, useReal, D3DRS_ALPHABLENDENABLE, st->ab);
+        SafeSetRS(dev, useReal, D3DRS_SRCBLEND, st->sb);
+        SafeSetRS(dev, useReal, D3DRS_DESTBLEND, st->db);
     }
-    if (st->fixCull) RealSetRS(dev, D3DRS_CULLMODE, st->cull);
-    if (st->fixLit)  RealSetRS(dev, D3DRS_LIGHTING, st->lit);
-    if (st->fixCW)   RealSetRS(dev, D3DRS_COLORWRITEENABLE, st->cw);
-    if (st->fixZ)    RealSetRS(dev, D3DRS_ZENABLE, st->z);
-    if (st->fixFog)  RealSetRS(dev, D3DRS_FOGENABLE, st->fog);
+    if (st->fixCull) SafeSetRS(dev, useReal, D3DRS_CULLMODE, st->cull);
+    if (st->fixLit)  SafeSetRS(dev, useReal, D3DRS_LIGHTING, st->lit);
+    if (st->fixCW)   SafeSetRS(dev, useReal, D3DRS_COLORWRITEENABLE, st->cw);
+    if (st->fixZ)    SafeSetRS(dev, useReal, D3DRS_ZENABLE, st->z);
+    if (st->fixFog)  SafeSetRS(dev, useReal, D3DRS_FOGENABLE, st->fog);
 
     if (st->ps) st->ps->Release();
     if (st->vs) st->vs->Release();
@@ -868,20 +1157,21 @@ static HRESULT STDMETHODCALLTYPE Hooked_DIP(
     if (reason == 0) {
         hr = g_origDIP(self, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
     } else {
-        IDirect3DDevice9* dev = TargetDev(self);
-        bool useReal = (g_realDIP != nullptr && g_realDevice != nullptr && dev == g_realDevice);
+        bool useReal = false;
+        IDirect3DDevice9* dev = TargetDev(self, &useReal);
+        PreLogBypass(1, reason, self, dev, useReal, td, hasTex, primCount, NumVertices);
         SavedState st;
-        ApplyBypassState(dev, reason, &st);
+        ApplyBypassState(dev, useReal, reason, &st);
         hr = useReal
             ? g_realDIP(dev, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount)
             : g_origDIP(self, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
         if (FAILED(hr) && st.vs && !st.disableVS && useReal) {
             st.disableVS = true;
-            RealSetVS(dev, nullptr);
+            SafeSetVS(dev, useReal, nullptr);
             hr = g_realDIP(dev, Type, BaseVertexIndex, MinVertexIndex, NumVertices, startIndex, primCount);
         }
         LogBypassEvent(1, reason, useReal, hr, td, hasTex, st, primCount, NumVertices);
-        RestoreBypassState(dev, &st);
+        RestoreBypassState(dev, useReal, &st);
     }
 
     InterlockedDecrement(&g_inDrawHook);
@@ -905,20 +1195,23 @@ static HRESULT STDMETHODCALLTYPE Hooked_DP(
     if (reason == 0) {
         hr = g_origDP(self, PrimitiveType, StartVertex, PrimitiveCount);
     } else {
-        IDirect3DDevice9* dev = TargetDev(self);
-        bool useReal = (g_realDP != nullptr && g_realDevice != nullptr && dev == g_realDevice);
+        bool useReal = false;
+        IDirect3DDevice9* dev = TargetDev(self, &useReal);
+        bool canReal = useReal && (g_realDP != nullptr);
+        if (!canReal) dev = self;
+        PreLogBypass(2, reason, self, dev, canReal, td, hasTex, PrimitiveCount, 0);
         SavedState st;
-        ApplyBypassState(dev, reason, &st);
-        hr = useReal
+        ApplyBypassState(dev, canReal, reason, &st);
+        hr = canReal
             ? g_realDP(dev, PrimitiveType, StartVertex, PrimitiveCount)
             : g_origDP(self, PrimitiveType, StartVertex, PrimitiveCount);
-        if (FAILED(hr) && st.vs && !st.disableVS && useReal) {
+        if (FAILED(hr) && st.vs && !st.disableVS && canReal) {
             st.disableVS = true;
-            RealSetVS(dev, nullptr);
+            SafeSetVS(dev, canReal, nullptr);
             hr = g_realDP(dev, PrimitiveType, StartVertex, PrimitiveCount);
         }
-        LogBypassEvent(2, reason, useReal, hr, td, hasTex, st, PrimitiveCount, 0);
-        RestoreBypassState(dev, &st);
+        LogBypassEvent(2, reason, canReal, hr, td, hasTex, st, PrimitiveCount, 0);
+        RestoreBypassState(dev, canReal, &st);
     }
 
     InterlockedDecrement(&g_inDrawHook);
@@ -943,20 +1236,23 @@ static HRESULT STDMETHODCALLTYPE Hooked_DPUP(
     if (reason == 0) {
         hr = g_origDPUP(self, PrimitiveType, PrimitiveCount, pVertexStreamZeroData, VertexStreamZeroStride);
     } else {
-        IDirect3DDevice9* dev = TargetDev(self);
-        bool useReal = (g_realDPUP != nullptr && g_realDevice != nullptr && dev == g_realDevice);
+        bool useReal = false;
+        IDirect3DDevice9* dev = TargetDev(self, &useReal);
+        bool canReal = useReal && (g_realDPUP != nullptr);
+        if (!canReal) dev = self;
+        PreLogBypass(3, reason, self, dev, canReal, td, hasTex, PrimitiveCount, 0);
         SavedState st;
-        ApplyBypassState(dev, reason, &st);
-        hr = useReal
+        ApplyBypassState(dev, canReal, reason, &st);
+        hr = canReal
             ? g_realDPUP(dev, PrimitiveType, PrimitiveCount, pVertexStreamZeroData, VertexStreamZeroStride)
             : g_origDPUP(self, PrimitiveType, PrimitiveCount, pVertexStreamZeroData, VertexStreamZeroStride);
-        if (FAILED(hr) && st.vs && !st.disableVS && useReal) {
+        if (FAILED(hr) && st.vs && !st.disableVS && canReal) {
             st.disableVS = true;
-            RealSetVS(dev, nullptr);
+            SafeSetVS(dev, canReal, nullptr);
             hr = g_realDPUP(dev, PrimitiveType, PrimitiveCount, pVertexStreamZeroData, VertexStreamZeroStride);
         }
-        LogBypassEvent(3, reason, useReal, hr, td, hasTex, st, PrimitiveCount, 0);
-        RestoreBypassState(dev, &st);
+        LogBypassEvent(3, reason, canReal, hr, td, hasTex, st, PrimitiveCount, 0);
+        RestoreBypassState(dev, canReal, &st);
     }
 
     InterlockedDecrement(&g_inDrawHook);
@@ -984,23 +1280,26 @@ static HRESULT STDMETHODCALLTYPE Hooked_DIPUP(
         hr = g_origDIPUP(self, PrimitiveType, MinVertexIndex, NumVertices, PrimitiveCount,
                          pIndexData, IndexDataFormat, pVertexStreamZeroData, VertexStreamZeroStride);
     } else {
-        IDirect3DDevice9* dev = TargetDev(self);
-        bool useReal = (g_realDIPUP != nullptr && g_realDevice != nullptr && dev == g_realDevice);
+        bool useReal = false;
+        IDirect3DDevice9* dev = TargetDev(self, &useReal);
+        bool canReal = useReal && (g_realDIPUP != nullptr);
+        if (!canReal) dev = self;
+        PreLogBypass(4, reason, self, dev, canReal, td, hasTex, PrimitiveCount, NumVertices);
         SavedState st;
-        ApplyBypassState(dev, reason, &st);
-        hr = useReal
+        ApplyBypassState(dev, canReal, reason, &st);
+        hr = canReal
             ? g_realDIPUP(dev, PrimitiveType, MinVertexIndex, NumVertices, PrimitiveCount,
                           pIndexData, IndexDataFormat, pVertexStreamZeroData, VertexStreamZeroStride)
             : g_origDIPUP(self, PrimitiveType, MinVertexIndex, NumVertices, PrimitiveCount,
                           pIndexData, IndexDataFormat, pVertexStreamZeroData, VertexStreamZeroStride);
-        if (FAILED(hr) && st.vs && !st.disableVS && useReal) {
+        if (FAILED(hr) && st.vs && !st.disableVS && canReal) {
             st.disableVS = true;
-            RealSetVS(dev, nullptr);
+            SafeSetVS(dev, canReal, nullptr);
             hr = g_realDIPUP(dev, PrimitiveType, MinVertexIndex, NumVertices, PrimitiveCount,
                              pIndexData, IndexDataFormat, pVertexStreamZeroData, VertexStreamZeroStride);
         }
-        LogBypassEvent(4, reason, useReal, hr, td, hasTex, st, PrimitiveCount, NumVertices);
-        RestoreBypassState(dev, &st);
+        LogBypassEvent(4, reason, canReal, hr, td, hasTex, st, PrimitiveCount, NumVertices);
+        RestoreBypassState(dev, canReal, &st);
     }
 
     InterlockedDecrement(&g_inDrawHook);
@@ -1013,11 +1312,15 @@ static HRESULT STDMETHODCALLTYPE Hooked_CreateDevice(
     DWORD BehaviorFlags, D3DPRESENT_PARAMETERS* pPP, IDirect3DDevice9** ppReturned
 ) {
     HRESULT hr = g_origCreateDevice(self, Adapter, DeviceType, hFocusWindow, BehaviorFlags, pPP, ppReturned);
+    EarlyLog("CreateDevice hr=0x%08lX flags=0x%lX bb=%ux%u ret=0x%p",
+             (unsigned long)hr, (unsigned long)BehaviorFlags,
+             pPP ? pPP->BackBufferWidth : 0, pPP ? pPP->BackBufferHeight : 0,
+             (ppReturned && *ppReturned) ? *ppReturned : nullptr);
     if (SUCCEEDED(hr) && ppReturned && *ppReturned) {
         bool isRealWindow = (pPP && (pPP->BackBufferWidth >= 320 || pPP->BackBufferWidth == 0) &&
                              (pPP->BackBufferHeight >= 200 || pPP->BackBufferHeight == 0));
         if (isRealWindow || !g_realCaptured) {
-            CaptureRealDeviceVTable(*ppReturned, "CREATEDEVICE_HOOK");
+            CaptureRealDeviceVTable(*ppReturned, "CREATEDEVICE_HOOK", true);
             if (isRealWindow && pPP && pPP->BackBufferWidth > 0 && pPP->BackBufferHeight > 0) {
                 g_bbW = pPP->BackBufferWidth;
                 g_bbH = pPP->BackBufferHeight;
@@ -1031,6 +1334,7 @@ static HRESULT STDMETHODCALLTYPE Hooked_CreateDevice(
 static IDirect3D9* WINAPI Hooked_Direct3DCreate9(UINT SDKVersion) {
     if (!g_origDirect3DCreate9) return nullptr;
     IDirect3D9* d3d = g_origDirect3DCreate9(SDKVersion);
+    EarlyLog("Direct3DCreate9(sdk=%u) -> 0x%p", SDKVersion, d3d);
     if (d3d && IsReadablePtr(d3d, sizeof(void*))) {
         void** vtbl = *(void***)d3d;
         if (IsReadablePtr(vtbl, (VTBL_ID3D9_CREATEDEVICE + 1) * sizeof(void*)) &&
@@ -1042,6 +1346,7 @@ static IDirect3D9* WINAPI Hooked_Direct3DCreate9(UINT SDKVersion) {
                 VirtualProtect(&vtbl[VTBL_ID3D9_CREATEDEVICE], sizeof(void*), oldProt, &oldProt);
                 FlushInstructionCache(GetCurrentProcess(), &vtbl[VTBL_ID3D9_CREATEDEVICE], sizeof(void*));
                 g_hookedID3D9Vtbl = vtbl;
+                EarlyLog("IDirect3D9::CreateDevice vtbl[16] hooked (orig=0x%p)", (void*)g_origCreateDevice);
             }
         }
     }
@@ -1074,23 +1379,34 @@ static bool TryHookDirect3DCreate9IAT() {
                     g_origDirect3DCreate9 = (Direct3DCreate9_t)thunk->u1.Function;
                     thunk->u1.Function = (ULONG_PTR)&Hooked_Direct3DCreate9;
                     VirtualProtect(&thunk->u1.Function, sizeof(ULONG_PTR), oldProt, &oldProt);
+                    EarlyLog("IAT hook OK (orig=0x%p)", (void*)g_origDirect3DCreate9);
                     return true;
                 }
             }
         }
     }
+    EarlyLog("IAT hook FAIL (Direct3DCreate9 tidak ditemukan di IAT exe)");
     return false;
 }
 
-// Fallback aman: hanya patch jika prologue persis 5 byte "mov edi,edi; push ebp; mov ebp,esp"
 static bool TryDetourDirect3DCreate9Export() {
     if (!g_d3d9Mod) g_d3d9Mod = GetModuleHandleA("d3d9.dll");
-    if (!g_d3d9Mod) return false;
+    if (!g_d3d9Mod) {
+        EarlyLog("Detour FAIL (d3d9.dll belum ter-load)");
+        return false;
+    }
     BYTE* fn = (BYTE*)GetProcAddress(g_d3d9Mod, "Direct3DCreate9");
-    if (!fn || !IsReadablePtr(fn, 5)) return false;
+    if (!fn || !IsReadablePtr(fn, 8)) {
+        EarlyLog("Detour FAIL (GetProcAddress NULL)");
+        return false;
+    }
 
     static const BYTE kHotpatchPrologue[5] = { 0x8B, 0xFF, 0x55, 0x8B, 0xEC };
-    if (std::memcmp(fn, kHotpatchPrologue, 5) != 0) return false;
+    if (std::memcmp(fn, kHotpatchPrologue, 5) != 0) {
+        EarlyLog("Detour SKIP (prologue=%02X %02X %02X %02X %02X)",
+                 fn[0], fn[1], fn[2], fn[3], fn[4]);
+        return false;
+    }
 
     BYTE* tramp = (BYTE*)VirtualAlloc(nullptr, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
     if (!tramp) return false;
@@ -1113,6 +1429,7 @@ static bool TryDetourDirect3DCreate9Export() {
     *(DWORD*)(fn + 1) = (DWORD)((BYTE*)&Hooked_Direct3DCreate9 - (fn + 5));
     VirtualProtect(fn, 5, oldProt, &oldProt);
     FlushInstructionCache(GetCurrentProcess(), fn, 5);
+    EarlyLog("Detour export OK (fn=0x%p tramp=0x%p)", fn, tramp);
     return true;
 }
 
@@ -1135,50 +1452,106 @@ static bool InstallDeviceHooks(IDirect3DDevice9* dev) {
     if (!IsReadablePtr(vtbl, (VTBL_DEV_DIPUP + 1) * sizeof(void*))) return false;
 
     bool ok = true;
-    ok &= PatchVTableSlot(vtbl, VTBL_DEV_RESET, (void*)&Hooked_Reset,         (void**)&g_origReset);
+    ok &= PatchVTableSlot(vtbl, VTBL_DEV_RESET, (void*)&Hooked_Reset,           (void**)&g_origReset);
     ok &= PatchVTableSlot(vtbl, VTBL_DEV_SETRT, (void*)&Hooked_SetRenderTarget, (void**)&g_origSetRT);
-    ok &= PatchVTableSlot(vtbl, VTBL_DEV_DP,    (void*)&Hooked_DP,            (void**)&g_origDP);
-    ok &= PatchVTableSlot(vtbl, VTBL_DEV_DIP,   (void*)&Hooked_DIP,           (void**)&g_origDIP);
-    ok &= PatchVTableSlot(vtbl, VTBL_DEV_DPUP,  (void*)&Hooked_DPUP,          (void**)&g_origDPUP);
-    ok &= PatchVTableSlot(vtbl, VTBL_DEV_DIPUP, (void*)&Hooked_DIPUP,         (void**)&g_origDIPUP);
+    ok &= PatchVTableSlot(vtbl, VTBL_DEV_DP,    (void*)&Hooked_DP,              (void**)&g_origDP);
+    ok &= PatchVTableSlot(vtbl, VTBL_DEV_DIP,   (void*)&Hooked_DIP,             (void**)&g_origDIP);
+    ok &= PatchVTableSlot(vtbl, VTBL_DEV_DPUP,  (void*)&Hooked_DPUP,            (void**)&g_origDPUP);
+    ok &= PatchVTableSlot(vtbl, VTBL_DEV_DIPUP, (void*)&Hooked_DIPUP,           (void**)&g_origDIPUP);
     g_hookedDevVtbl = vtbl;
 
-    // Jika kebetulan dev ini sendiri belum di-hook propershaders, simpan real ptr juga
-    if (!g_realCaptured && g_origDIP && IsInModule((void*)g_origDIP, g_d3d9Mod)) {
-        g_realDevice = dev;
-        g_realDIP = g_origDIP;
-        g_realDP  = g_origDP;
-        g_realDPUP = g_origDPUP;
-        g_realDIPUP = g_origDIPUP;
-        g_realReset = g_origReset;
-        g_realSetRT = g_origSetRT;
-        g_realSetRS = (SetRenderState_t)vtbl[VTBL_DEV_SETRS];
-        g_realSetTSS = (SetTextureStageState_t)vtbl[VTBL_DEV_SETTSS];
-        g_realSetVS = (SetVertexShader_t)vtbl[VTBL_DEV_SETVS];
-        g_realSetPS = (SetPixelShader_t)vtbl[VTBL_DEV_SETPS];
-        g_captureSource = "LIVE_DEVICE_CLEAN";
-        g_realCaptured = true;
+    // Jika dev sendiri kebetulan belum di-hook propershaders, simpan real ptr juga
+    if (!g_realVerified && g_origDIP && IsInModule((void*)g_origDIP, g_d3d9Mod)) {
+        CaptureRealDeviceVTable(dev, "LIVE_DEVICE_CLEAN", false);
+        if (g_origDIP) g_realDIP = g_origDIP;
+        if (g_origDP) g_realDP = g_origDP;
+        if (g_origDPUP) g_realDPUP = g_origDPUP;
+        if (g_origDIPUP) g_realDIPUP = g_origDIPUP;
+        if (g_origReset) g_realReset = g_origReset;
+        if (g_origSetRT) g_realSetRT = g_origSetRT;
     }
 
     char chainDesc[128] = {0}, realDesc[128] = {0};
     DescribeAddress((void*)g_origDIP, chainDesc, sizeof(chainDesc));
     DescribeAddress((void*)g_realDIP, realDesc, sizeof(realDesc));
-    LogMsg("OK: Hook device terpasang dev=0x%p vtbl=0x%p oDIP=%s | REAL_DIP=%s (src=%s)",
-           dev, vtbl, chainDesc, realDesc, g_captureSource);
+    LogMsg("OK: Hook device terpasang dev=0x%p vtbl=0x%p oDIP=%s | REAL_DIP=%s (verified=%d src=%s realDev=0x%p)",
+           dev, vtbl, chainDesc, realDesc, g_realVerified ? 1 : 0, g_captureSource, g_realDevice);
     return ok;
+}
+
+static void SyncAndVerifyRealDevice(IDirect3DDevice9* dev) {
+    if (!g_d3d9Mod) g_d3d9Mod = GetModuleHandleA("d3d9.dll");
+    void** devVtbl = *(void***)dev;
+    DumpKeyVTableSlots("GAME", devVtbl);
+
+    if (g_realCaptured && g_realRefSlotsValid) {
+        if (g_realDevice == dev) {
+            // Pastikan device dari CreateDevice masih cocok
+            int inD3D9 = 0, match = 0, mismatch = 0;
+            bool ok = VerifyAgainstRefSlots(devVtbl, g_realRefSlots, &inD3D9, &match, &mismatch);
+            LogMsg("INFO: Verifikasi CreateDevice == gameDev: ok=%d (inD3D9=%d match=%d mismatch=%d)",
+                   ok ? 1 : 0, inD3D9, match, mismatch);
+            if (!ok) {
+                g_realVerified = false;
+            }
+            return;
+        }
+
+        // dev != g_realDevice: bisa jadi dev adalah wrapper di atas g_realDevice (propershaders.asi)
+        int inD3D9 = 0, match = 0, mismatch = 0;
+        bool sameClass = VerifyAgainstRefSlots(devVtbl, g_realRefSlots, &inD3D9, &match, &mismatch);
+        if (sameClass) {
+            LogMsg("INFO: Sinkronisasi realDev 0x%p -> 0x%p (COCOK inD3D9=%d match=%d mismatch=%d)",
+                   g_realDevice, dev, inD3D9, match, mismatch);
+            g_realDevice = dev;
+            g_realVerified = (g_realDIP != nullptr);
+            return;
+        }
+
+        if (g_captureFromCreateDevice && g_realDevice && IsReadablePtr(g_realDevice, sizeof(void*))) {
+            void** rVtbl = *(void***)g_realDevice;
+            if (IsReadablePtr(rVtbl, (VTBL_DEV_DIP + 1) * sizeof(void*)) &&
+                IsInModule(rVtbl[VTBL_DEV_DIP], g_d3d9Mod)) {
+                LogMsg("INFO: gameDev=0x%p adalah WRAPPER (inD3D9=%d match=%d). Tetap pakai realDev asli=0x%p dari CreateDevice!",
+                       dev, inD3D9, match, g_realDevice);
+                g_realVerified = true;
+                return;
+            }
+        }
+
+        LogMsg("WARN: gameDev=0x%p tidak cocok dengan realDev=0x%p (inD3D9=%d match=%d mismatch=%d) -> reset & coba dummy probe",
+               dev, g_realDevice, inD3D9, match, mismatch);
+        ResetRealPointers();
+    }
+
+    // Jika belum terverifikasi lewat CreateDevice, lakukan dummy probe terverifikasi
+    if (!g_realVerified && g_cfg.useRealD3D9) {
+        CaptureAndVerifyFromDummyDevice(dev);
+    }
 }
 
 static DWORD WINAPI InitThread(LPVOID) {
     LoadConfig();
     if (g_cfg.enableLog && g_logPath[0]) {
         FILE* f = std::fopen(g_logPath, "w");
-        if (f) std::fclose(f);
+        if (f) {
+            if (g_earlyLogLen > 0) {
+                std::fwrite(g_earlyLog, 1, (size_t)g_earlyLogLen, f);
+            }
+            std::fclose(f);
+        }
     }
+    InterlockedExchange(&g_initFinished, 1);
 
     if (g_cfg.hookDelayMs > 0) Sleep(g_cfg.hookDelayMs);
 
-    LogMsg("00_mattext_bypass start | Enabled=%d Mode=%d DevicePtrAddr=0x%lX",
-           g_cfg.enabled, g_cfg.bypassMode, (unsigned long)g_cfg.devicePtrAddr);
+    char d3dPath[MAX_PATH] = {0};
+    if (!g_d3d9Mod) g_d3d9Mod = GetModuleHandleA("d3d9.dll");
+    if (g_d3d9Mod) GetModuleFileNameA(g_d3d9Mod, d3dPath, MAX_PATH);
+
+    LogMsg("00_mattext_bypass start | Enabled=%d Mode=%d UseRealD3D9=%d DevicePtrAddr=0x%lX | d3d9=%s (0x%p)",
+           g_cfg.enabled, g_cfg.bypassMode, g_cfg.useRealD3D9,
+           (unsigned long)g_cfg.devicePtrAddr, d3dPath[0] ? d3dPath : "NOT_LOADED", g_d3d9Mod);
 
     IDirect3DDevice9* dev = nullptr;
     for (int tries = 0; tries < 300; ++tries) {
@@ -1195,22 +1568,16 @@ static DWORD WINAPI InitThread(LPVOID) {
         return 0;
     }
 
-    if (!g_d3d9Mod) g_d3d9Mod = GetModuleHandleA("d3d9.dll");
-    if (!g_realCaptured) CaptureFromDummyDevice();
-    if (g_realCaptured && g_realDevice != dev) {
-        LogMsg("INFO: Sinkronisasi g_realDevice=0x%p -> dev game=0x%p", g_realDevice, dev);
-        g_realDevice = dev;
-    }
+    SyncAndVerifyRealDevice(dev);
 
     RefreshBackBufferInfo(dev);
-    LogMsg("INFO: BB=%ux%u(f=%d) | BYPASS_STATUS=%s (src=%s)",
+    LogMsg("INFO: BB=%ux%u(f=%d) | BYPASS_STATUS=%s (src=%s realDev=0x%p)",
            g_bbW, g_bbH, (int)g_bbFmt,
-           g_realCaptured ? "REAL_D3D9_OK" : "FALLBACK_NO_CLEAN_PTR",
-           g_captureSource);
+           (g_cfg.useRealD3D9 && g_realVerified) ? "REAL_D3D9_VERIFIED" : "FALLBACK_CHAIN_SAFE",
+           g_captureSource, g_realDevice);
 
     InstallDeviceHooks(dev);
 
-    // Loop hotkey live (F9=toggle, F10=cycle Mode 1/2/3) + auto-rehook bila tertimpa
     bool prevF9 = false, prevF10 = false;
     int tick = 0;
     while (true) {
@@ -1243,7 +1610,11 @@ static DWORD WINAPI InitThread(LPVOID) {
             void** vtbl = *(void***)curDev;
             if (IsReadablePtr(vtbl, (VTBL_DEV_DIPUP + 1) * sizeof(void*)) &&
                 vtbl[VTBL_DEV_DIP] != (void*)&Hooked_DIP) {
-                LogMsg("INFO: vtable[82] tertimpa, memasang ulang hook bypass...");
+                LogMsg("INFO: vtable[82] tertimpa atau device berubah (0x%p), verifikasi & pasang ulang hook...", curDev);
+                if (curDev != dev) {
+                    dev = curDev;
+                    SyncAndVerifyRealDevice(curDev);
+                }
                 InstallDeviceHooks(curDev);
             }
         }
@@ -1326,9 +1697,13 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
         g_stateCsInit = true;
         InitPaths(hModule);
 
-        // Pasang pre-hook Direct3DCreate9 sedini mungkin (sebelum propershaders.asi jalan)
         g_d3d9Mod = GetModuleHandleA("d3d9.dll");
-        if (!TryHookDirect3DCreate9IAT()) {
+        EarlyLog("DllMain attach | d3d9Mod=0x%p", g_d3d9Mod);
+
+        bool iatOk = TryHookDirect3DCreate9IAT();
+        if (!iatOk) {
+            TryDetourDirect3DCreate9Export();
+        } else if (g_d3d9Mod && IsInModule((void*)g_origDirect3DCreate9, g_d3d9Mod)) {
             TryDetourDirect3DCreate9Export();
         }
 
