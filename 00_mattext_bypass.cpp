@@ -1,1173 +1,916 @@
-#define _CRT_SECURE_NO_WARNINGS
 #define WIN32_LEAN_AND_MEAN
-
+#define NOMINMAX
 #include <windows.h>
 #include <d3d9.h>
+#include <intrin.h>
 
 #include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <mutex>
+#include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
-// =========================
-// Tipe fungsi D3D9 (x86 COM)
-// =========================
-using Reset_t = HRESULT(STDMETHODCALLTYPE*)(
-    IDirect3DDevice9* self,
-    D3DPRESENT_PARAMETERS* pPresentationParameters);
+#pragma intrinsic(_ReturnAddress)
 
-using SetRenderTarget_t = HRESULT(STDMETHODCALLTYPE*)(
-    IDirect3DDevice9* self,
-    DWORD renderTargetIndex,
-    IDirect3DSurface9* pRenderTarget);
+// ============================================================================
+// Constants & D3D9 VTable indices (x86 GTA SA 1.0 US)
+// ============================================================================
+static constexpr uintptr_t ADDR_RWD3D9_DEVICE = 0xC97C28;
 
-using DrawPrimitive_t = HRESULT(STDMETHODCALLTYPE*)(
-    IDirect3DDevice9* self,
-    D3DPRIMITIVETYPE primType,
-    UINT startVertex,
-    UINT primCount);
+static constexpr size_t VTBL_RESET          = 16;
+static constexpr size_t VTBL_SETRT          = 37;
+static constexpr size_t VTBL_DRAWPRIMITIVE  = 81;
+static constexpr size_t VTBL_DRAWINDEXED    = 82;
 
-using DrawIndexedPrimitive_t = HRESULT(STDMETHODCALLTYPE*)(
-    IDirect3DDevice9* self,
-    D3DPRIMITIVETYPE primType,
-    INT baseVertexIndex,
-    UINT minVertexIndex,
-    UINT numVertices,
-    UINT startIndex,
-    UINT primCount);
+// Minimal ID3DBlob interface so we don't need d3dcompiler.h / d3dcompiler.lib
+struct ID3DBlob_Min : public IUnknown {
+    virtual LPVOID STDMETHODCALLTYPE GetBufferPointer() = 0;
+    virtual SIZE_T STDMETHODCALLTYPE GetBufferSize() = 0;
+};
 
-using DrawPrimitiveUP_t = HRESULT(STDMETHODCALLTYPE*)(
-    IDirect3DDevice9* self,
-    D3DPRIMITIVETYPE primType,
-    UINT primCount,
-    const void* pVertexStreamZeroData,
-    UINT vertexStreamZeroStride);
-
-using DrawIndexedPrimitiveUP_t = HRESULT(STDMETHODCALLTYPE*)(
-    IDirect3DDevice9* self,
-    D3DPRIMITIVETYPE primType,
-    UINT minVertexIndex,
-    UINT numVertices,
-    UINT primCount,
-    const void* pIndexData,
-    D3DFORMAT indexDataFormat,
-    const void* pVertexStreamZeroData,
-    UINT vertexStreamZeroStride);
-
-using D3DCompile_t = HRESULT(WINAPI*)(
-    LPCVOID pSrcData, SIZE_T srcDataSize, LPCSTR pSourceName,
+using PFN_D3DCompile = HRESULT(WINAPI*)(
+    LPCVOID pSrcData, SIZE_T SrcDataSize, LPCSTR pSourceName,
     const void* pDefines, void* pInclude, LPCSTR pEntrypoint,
-    LPCSTR pTarget, UINT flags1, UINT flags2,
-    void** ppCode, void** ppErrorMsgs);
+    LPCSTR pTarget, UINT Flags1, UINT Flags2,
+    ID3DBlob_Min** ppCode, ID3DBlob_Min** ppErrorMsgs);
 
-struct MiniBlobVtbl {
-    HRESULT(STDMETHODCALLTYPE* QueryInterface)(void*, REFIID, void**);
-    ULONG(STDMETHODCALLTYPE* AddRef)(void*);
-    ULONG(STDMETHODCALLTYPE* Release)(void*);
-    LPVOID(STDMETHODCALLTYPE* GetBufferPointer)(void*);
-    SIZE_T(STDMETHODCALLTYPE* GetBufferSize)(void*);
-};
-struct MiniBlob { MiniBlobVtbl* vtbl; };
-
-// Helper IID agar aman di MinGW-w64 tanpa perlu -ldxguid
-static REFIID GetTex9IID() {
-#ifdef _MSC_VER
-    return __uuidof(IDirect3DTexture9);
-#else
-    static const GUID kIID_IDirect3DTexture9 = {
-        0x85c31227, 0x3de5, 0x4f00, { 0x9b, 0x3a, 0xf1, 0x1a, 0xc3, 0x8c, 0x18, 0xb5 }
-    };
-    return kIID_IDirect3DTexture9;
-#endif
-}
-
-// Slot vtable IDirect3DDevice9
-static constexpr size_t VTBL_RESET = 16;
-static constexpr size_t VTBL_SETRT = 37;
-static constexpr size_t VTBL_DP    = 81;
-static constexpr size_t VTBL_DIP   = 82;
-static constexpr size_t VTBL_DPUP  = 83;
-static constexpr size_t VTBL_DIPUP = 84;
-
-static constexpr size_t kHookSlots[6] = {
-    VTBL_RESET, VTBL_SETRT, VTBL_DP, VTBL_DIP, VTBL_DPUP, VTBL_DIPUP
-};
+using PFN_Reset = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
+using PFN_SetRT = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, DWORD, IDirect3DSurface9*);
+using PFN_DP    = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT);
+using PFN_DIP   = HRESULT(STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
 
 struct Config {
-    bool enabled = true;
-    int mode = 1;                  // 0=log only, 1=safe patch, 2=aggressive (+ps_3_0 fallback)
-    bool patchOffscreen = true;
-    bool patchWorld = true;
-    bool forceNoCullWorld = true;
-    bool worldTexOnly = false;     // true = TSS0 SELECTARG1 (abaikan vertex color/diffuse hitam)
-    bool dumpBmp = true;
-    int maxBmpDumps = 6;
-    int maxBypassLogs = 80;
-    uintptr_t devicePtrAddr = 0x00C97C28;
+    int enabled              = 1;
+    int mode                 = 1;   // 0=observe, 1=FFP NULL PS (skip VS3), 2=FFP + ps_3_0 fallback
+    int offscreenPatch       = 1;   // 1=patch candidate RT baking draws too
+    int ps3IgnoreVertexColor = 0;   // 1=sample tex2D only if vs_3_0 doesn't output COLOR0
+    int maxBakedLogs         = 120;
+    int maxOffscreenLogs     = 120;
+    int maxWorldHitLogs      = 120;
+    int maxEvictLogs         = 60;
+    int maxNormalDumps       = 6;
+    int maxRgbZeroDumps      = 6;
 };
 
-struct OrigVtbl {
-    void* fn[6] = {};
-    bool warnedWrap[6] = {};
+struct TexMeta {
+    UINT      w           = 0;
+    UINT      h           = 0;
+    D3DFORMAT fmt         = D3DFMT_UNKNOWN;
+    bool      fromSamp    = false;
+    uint32_t  draws       = 0;
+    bool      bakedLogged = false;
 };
 
-struct RTStat {
-    uintptr_t texPtr = 0;
-    UINT w = 0;
-    UINT h = 0;
-    DWORD fmt = 0;
-    bool sampPreset = false;
-    bool dumped = false;
-    uint32_t drawCount = 0;
-};
+// ============================================================================
+// Globals
+// ============================================================================
+static HMODULE          g_selfMod = nullptr;
+static std::string      g_baseDir;
+static std::string      g_iniPath;
+static std::string      g_logPath;
+static FILE*            g_logFile = nullptr;
+static CRITICAL_SECTION g_logCs;
+static CRITICAL_SECTION g_stateCs;
+static Config           g_cfg;
 
-struct ScopedFlag {
-    bool& ref;
-    explicit ScopedFlag(bool& r) : ref(r) { ref = true; }
-    ~ScopedFlag() { ref = false; }
-    ScopedFlag(const ScopedFlag&) = delete;
-    ScopedFlag& operator=(const ScopedFlag&) = delete;
-};
+static PFN_Reset g_oReset = nullptr;
+static PFN_SetRT g_oSetRT = nullptr;
+static PFN_DP    g_oDP    = nullptr;
+static PFN_DIP   g_oDIP   = nullptr;
 
-template <typename T>
-static inline void SafeRelease(T*& p) {
-    if (p) {
-        p->Release();
-        p = nullptr;
+static uintptr_t g_sampBase = 0;
+static uintptr_t g_sampEnd  = 0;
+
+static UINT      g_bbW   = 0;
+static UINT      g_bbH   = 0;
+static D3DFORMAT g_bbFmt = D3DFMT_UNKNOWN;
+
+static std::unordered_map<uintptr_t, TexMeta>  g_trackedTexs;
+static std::unordered_map<uintptr_t, uint32_t> g_vsVerCache;
+static std::atomic<uint32_t> g_trackedCount{0};
+
+static uintptr_t g_currentRT      = 0;
+static uint32_t  g_currentRTDraws = 0;
+static bool      g_isWorldRT      = false;
+
+static thread_local bool g_inSetRT = false;
+static thread_local bool g_inDraw  = false;
+
+static IDirect3DPixelShader9* g_fallbackPS3[4] = {};
+static bool g_ps3InitTried = false;
+
+static std::atomic<uint64_t> g_offscreenDraws{0};
+static std::atomic<uint64_t> g_worldHits{0};
+static std::atomic<uint64_t> g_staleEvicted{0};
+
+static std::atomic<int> g_trackLogs{0};
+static std::atomic<int> g_bakedLogs{0};
+static std::atomic<int> g_offscreenLogs{0};
+static std::atomic<int> g_worldHitLogs{0};
+static std::atomic<int> g_evictLogs{0};
+
+static std::atomic<uint32_t> g_dumpIdx{0};
+static std::atomic<int>      g_normalDumps{0};
+static std::atomic<int>      g_rgbZeroDumps{0};
+
+// ============================================================================
+// Logging & Utility Helpers
+// ============================================================================
+static void LogFmt(const char* fmt, ...) {
+    EnterCriticalSection(&g_logCs);
+    if (!g_logFile) {
+        LeaveCriticalSection(&g_logCs);
+        return;
     }
-}
 
-// =========================
-// State Global
-// =========================
-static HMODULE g_hSelf = nullptr;
-static HMODULE g_hD3D9 = nullptr;
-static HANDLE g_hThread = nullptr;
-
-static char g_dirPath[MAX_PATH] = {};
-static char g_logPath[MAX_PATH] = {};
-static char g_iniPath[MAX_PATH] = {};
-static Config g_cfg;
-
-static std::mutex g_logMtx;
-static std::mutex g_vtblMtx;
-static std::mutex g_rtMtx;
-
-static std::unordered_map<uintptr_t, OrigVtbl> g_origByVtbl;
-static std::unordered_set<uintptr_t> g_trackedTexs;
-static std::unordered_map<uintptr_t, RTStat> g_rtStats;
-
-static std::atomic<bool> g_running{ false };
-static std::atomic<bool> g_bbDirty{ true };
-static std::atomic<UINT> g_bbW{ 0 };
-static std::atomic<UINT> g_bbH{ 0 };
-static std::atomic<DWORD> g_bbFmt{ 0 };
-static std::atomic<DWORD> g_lastBBTryTick{ 0 };
-static std::atomic<int> g_logCount{ 0 };
-static std::atomic<int> g_worldHitLogs{ 0 };
-static std::atomic<int> g_dumpCount{ 0 };
-static std::atomic<int> g_dumpCountOther{ 0 };
-static std::atomic<uint32_t> g_totalOffscreenDraws{ 0 };
-static std::atomic<uint32_t> g_totalWorldHits{ 0 };
-
-static IDirect3DDevice9* g_lastDev = nullptr;
-static void** g_lastVtbl = nullptr;
-
-// Fallback Pixel Shader 3.0 untuk Mode=2 jika propershaders memakai VS 3.0
-static IDirect3DPixelShader9* g_fallbackPS3 = nullptr;
-static IDirect3DDevice9* g_fallbackPSDev = nullptr;
-static bool g_triedCompilePS3 = false;
-
-// Re-entrancy guard per thread (aman untuk wrapper SAMPGraphicRestore -> propershaders)
-static thread_local bool g_inBypass = false;
-
-// Forward declarations hook
-static HRESULT STDMETHODCALLTYPE HookReset(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
-static HRESULT STDMETHODCALLTYPE HookSetRT(IDirect3DDevice9*, DWORD, IDirect3DSurface9*);
-static HRESULT STDMETHODCALLTYPE HookDP(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT);
-static HRESULT STDMETHODCALLTYPE HookDIP(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
-static HRESULT STDMETHODCALLTYPE HookDPUP(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, const void*, UINT);
-static HRESULT STDMETHODCALLTYPE HookDIPUP(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void*, D3DFORMAT, const void*, UINT);
-
-static void* GetHookFuncByIndex(int i) {
-    switch (i) {
-    case 0: return reinterpret_cast<void*>(&HookReset);
-    case 1: return reinterpret_cast<void*>(&HookSetRT);
-    case 2: return reinterpret_cast<void*>(&HookDP);
-    case 3: return reinterpret_cast<void*>(&HookDIP);
-    case 4: return reinterpret_cast<void*>(&HookDPUP);
-    case 5: return reinterpret_cast<void*>(&HookDIPUP);
-    default: return nullptr;
-    }
-}
-
-// =========================
-// Helper Pembacaan Memori Aman (MSVC SEH / MinGW VirtualQuery)
-// =========================
-#ifndef _MSC_VER
-static bool IsReadableRange(const void* addr, size_t bytes) {
-    if (!addr || bytes == 0) return false;
-    uintptr_t start = reinterpret_cast<uintptr_t>(addr);
-    uintptr_t end = start + bytes;
-    if (end < start) return false;
-
-    uintptr_t cur = start;
-    while (cur < end) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (VirtualQuery(reinterpret_cast<const void*>(cur), &mbi, sizeof(mbi)) == 0) {
-            return false;
-        }
-        if (mbi.State != MEM_COMMIT) return false;
-
-        const DWORD prot = mbi.Protect;
-        if ((prot & PAGE_GUARD) || (prot & PAGE_NOACCESS)) return false;
-
-        const DWORD readableMask =
-            PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
-            PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-        if ((prot & readableMask) == 0) return false;
-
-        uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-        if (regionEnd <= cur) return false;
-        cur = regionEnd;
-    }
-    return true;
-}
-#endif
-
-static bool SafeReadPtrRaw(const void* addr, void** out) {
-    if (!addr || !out) return false;
-#ifdef _MSC_VER
-    __try {
-        *out = *reinterpret_cast<void* const*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-#else
-    if (!IsReadableRange(addr, sizeof(void*))) return false;
-    *out = *reinterpret_cast<void* const*>(addr);
-    return true;
-#endif
-}
-
-static bool SafeGetVtbl(const void* obj, void*** outVtbl) {
-    void* raw = nullptr;
-    if (!SafeReadPtrRaw(obj, &raw) || !raw) return false;
-    *outVtbl = reinterpret_cast<void**>(raw);
-    return true;
-}
-
-static bool PatchVtableSlot(void** vtbl, size_t index, void* newFn) {
-    if (!vtbl || !newFn) return false;
-    DWORD oldProt = 0;
-    void** slot = &vtbl[index];
-    if (!VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) {
-        return false;
-    }
-    InterlockedExchangePointer(slot, newFn);
-    DWORD dummy = 0;
-    VirtualProtect(slot, sizeof(void*), oldProt, &dummy);
-    return true;
-}
-
-static void RestoreVtableSlot(void** vtbl, size_t index, void* hookFn, void* origFn) {
-    void* cur = nullptr;
-    if (!SafeReadPtrRaw(&vtbl[index], &cur)) return;
-    if (cur == hookFn && origFn) {
-        PatchVtableSlot(vtbl, index, origFn);
-    }
-}
-
-// =========================
-// Path, INI & Logging
-// =========================
-static void BuildPaths() {
-    char selfPath[MAX_PATH] = {};
-    GetModuleFileNameA(g_hSelf, selfPath, MAX_PATH);
-    char* slash = std::strrchr(selfPath, '\\');
-    if (!slash) slash = std::strrchr(selfPath, '/');
-    if (slash) *(slash + 1) = '\0';
-
-    std::snprintf(g_dirPath, sizeof(g_dirPath), "%s", selfPath);
-    std::snprintf(g_logPath, sizeof(g_logPath), "%s00_mattext_bypass_2.log", selfPath);
-    std::snprintf(g_iniPath, sizeof(g_iniPath), "%s00_mattext_bypass.ini", selfPath);
-}
-
-static void WriteLog(const char* fmt, ...) {
-    if (!g_logPath[0]) return;
     SYSTEMTIME st{};
     GetLocalTime(&st);
+    std::fprintf(g_logFile, "[%02u:%02u:%02u.%03u] ",
+                 st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
 
-    char msg[1024] = {};
     va_list ap;
     va_start(ap, fmt);
-    std::vsnprintf(msg, sizeof(msg), fmt, ap);
+    std::vfprintf(g_logFile, fmt, ap);
     va_end(ap);
 
-    std::lock_guard<std::mutex> lock(g_logMtx);
-    FILE* f = std::fopen(g_logPath, "a");
-    if (!f) return;
-    std::fprintf(f, "[%02d:%02d:%02d.%03d] %s\n",
-                 st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, msg);
-    std::fclose(f);
+    std::fputc('\n', g_logFile);
+    std::fflush(g_logFile);
+    LeaveCriticalSection(&g_logCs);
+}
+
+static std::string GetDirOfModule(HMODULE mod) {
+    char path[MAX_PATH] = {};
+    GetModuleFileNameA(mod, path, MAX_PATH);
+    std::string s(path);
+    size_t pos = s.find_last_of("\\/");
+    return (pos != std::string::npos) ? s.substr(0, pos + 1) : ".\\";
+}
+
+static std::string FormatOwnerOffset(void* addr) {
+    if (!addr) return "null";
+    HMODULE mod = nullptr;
+    if (!GetModuleHandleExA(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCSTR>(addr), &mod) || !mod) {
+        char buf[32] = {};
+        std::snprintf(buf, sizeof(buf), "0x%08X", static_cast<unsigned>(reinterpret_cast<uintptr_t>(addr)));
+        return buf;
+    }
+    char path[MAX_PATH] = {};
+    GetModuleFileNameA(mod, path, MAX_PATH);
+    const char* name = std::strrchr(path, '\\');
+    name = name ? (name + 1) : path;
+
+    uintptr_t off = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(mod);
+    char buf[MAX_PATH + 32] = {};
+    std::snprintf(buf, sizeof(buf), "%s(+0x%X)", name, static_cast<unsigned>(off));
+    return buf;
 }
 
 static void LoadConfig() {
-    g_cfg.enabled = GetPrivateProfileIntA("Settings", "Enabled", 1, g_iniPath) != 0;
-    g_cfg.mode = GetPrivateProfileIntA("Settings", "Mode", 1, g_iniPath);
-    g_cfg.patchOffscreen = GetPrivateProfileIntA("Settings", "PatchOffscreen", 1, g_iniPath) != 0;
-    g_cfg.patchWorld = GetPrivateProfileIntA("Settings", "PatchWorld", 1, g_iniPath) != 0;
-    g_cfg.forceNoCullWorld = GetPrivateProfileIntA("Settings", "ForceNoCullWorld", 1, g_iniPath) != 0;
-    g_cfg.worldTexOnly = GetPrivateProfileIntA("Settings", "WorldTexOnly", 0, g_iniPath) != 0;
-    g_cfg.dumpBmp = GetPrivateProfileIntA("Settings", "DumpBmp", 1, g_iniPath) != 0;
-    g_cfg.maxBmpDumps = GetPrivateProfileIntA("Settings", "MaxBmpDumps", 6, g_iniPath);
-    g_cfg.maxBypassLogs = GetPrivateProfileIntA("Settings", "MaxBypassLogs", 80, g_iniPath);
-
-    char addrBuf[64] = {};
-    GetPrivateProfileStringA("Settings", "DevicePtrAddr", "0xC97C28", addrBuf, sizeof(addrBuf), g_iniPath);
-    unsigned long parsed = std::strtoul(addrBuf, nullptr, 0);
-    if (parsed != 0) g_cfg.devicePtrAddr = static_cast<uintptr_t>(parsed);
+    g_cfg.enabled              = GetPrivateProfileIntA("Config", "Enabled", 1, g_iniPath.c_str());
+    g_cfg.mode                 = GetPrivateProfileIntA("Config", "Mode", 1, g_iniPath.c_str());
+    g_cfg.offscreenPatch       = GetPrivateProfileIntA("Config", "OffscreenPatch", 1, g_iniPath.c_str());
+    g_cfg.ps3IgnoreVertexColor = GetPrivateProfileIntA("Config", "PS3IgnoreVertexColor", 0, g_iniPath.c_str());
+    g_cfg.maxBakedLogs         = GetPrivateProfileIntA("Config", "MaxBakedLogs", 120, g_iniPath.c_str());
+    g_cfg.maxOffscreenLogs     = GetPrivateProfileIntA("Config", "MaxOffscreenLogs", 120, g_iniPath.c_str());
+    g_cfg.maxWorldHitLogs      = GetPrivateProfileIntA("Config", "MaxWorldHitLogs", 120, g_iniPath.c_str());
+    g_cfg.maxEvictLogs         = GetPrivateProfileIntA("Config", "MaxEvictLogs", 60, g_iniPath.c_str());
+    g_cfg.maxNormalDumps       = GetPrivateProfileIntA("Config", "MaxNormalDumps", 6, g_iniPath.c_str());
+    g_cfg.maxRgbZeroDumps      = GetPrivateProfileIntA("Config", "MaxRgbZeroDumps", 6, g_iniPath.c_str());
 }
 
-static void FormatAddr(const void* addr, char* out, size_t outSz) {
-    if (!addr) {
-        std::snprintf(out, outSz, "NULL");
-        return;
+static IDirect3DDevice9* SafeGetGameDevice() {
+    __try {
+        return *reinterpret_cast<IDirect3DDevice9**>(ADDR_RWD3D9_DEVICE);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
     }
-    HMODULE mod = nullptr;
-    if (GetModuleHandleExA(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-            GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCSTR>(addr), &mod) && mod) {
-        char path[MAX_PATH] = {};
-        if (GetModuleFileNameA(mod, path, MAX_PATH) > 0) {
-            const char* name = std::strrchr(path, '\\');
-            if (!name) name = std::strrchr(path, '/');
-            name = name ? (name + 1) : path;
-            uintptr_t off = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(mod);
-            std::snprintf(out, outSz, "%s+0x%X", name, static_cast<unsigned int>(off));
-            return;
-        }
+}
+
+static bool RefreshSampBounds() {
+    if (g_sampBase != 0) return true;
+    HMODULE h = GetModuleHandleA("samp.dll");
+    if (!h) return false;
+    uintptr_t base = reinterpret_cast<uintptr_t>(h);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+    g_sampBase = base;
+    g_sampEnd  = base + nt->OptionalHeader.SizeOfImage;
+    return true;
+}
+
+static bool IsCalledFromSamp(void* retAddr) {
+    if (!RefreshSampBounds()) return false;
+    uintptr_t ra = reinterpret_cast<uintptr_t>(retAddr);
+    if (ra >= g_sampBase && ra < g_sampEnd) return true;
+
+    void* frames[12] = {};
+    USHORT count = CaptureStackBackTrace(1, 12, frames, nullptr);
+    for (USHORT i = 0; i < count; ++i) {
+        uintptr_t a = reinterpret_cast<uintptr_t>(frames[i]);
+        if (a >= g_sampBase && a < g_sampEnd) return true;
     }
-    std::snprintf(out, outSz, "0x%08X", static_cast<unsigned int>(reinterpret_cast<uintptr_t>(addr)));
+    return false;
 }
 
-// Hot-path: self pasti valid karena method vtable-nya sedang dipanggil
-static OrigVtbl GetOrigForObject(const void* self) {
-    if (!self) return OrigVtbl{};
-    void* raw = *reinterpret_cast<void* const*>(self);
-    if (!raw) return OrigVtbl{};
-    uintptr_t vtblKey = reinterpret_cast<uintptr_t>(raw);
-    std::lock_guard<std::mutex> lock(g_vtblMtx);
-    auto it = g_origByVtbl.find(vtblKey);
-    return (it != g_origByVtbl.end()) ? it->second : OrigVtbl{};
+static bool IsPowerOfTwo(UINT v) {
+    return v != 0 && (v & (v - 1)) == 0;
 }
 
-static bool IsPowerOfTwo(UINT x) {
-    return x != 0 && (x & (x - 1)) == 0;
+static bool IsCandidateRT(UINT w, UINT h, D3DFORMAT fmt, bool fromSamp) {
+    if (!fromSamp) return false;
+    if (fmt != D3DFMT_A8R8G8B8 && fmt != D3DFMT_X8R8G8B8) return false;
+    if (!IsPowerOfTwo(w) || !IsPowerOfTwo(h)) return false;
+    if (w > 512 || h > 512) return false;
+    if (w < 128 && h < 128) return false;
+    if (w < 16 || h < 16) return false;
+    return true;
 }
 
-static bool IsColorRTFormat(DWORD fmt) {
-    return fmt == D3DFMT_A8R8G8B8 || fmt == D3DFMT_X8R8G8B8;
-}
-
-static bool IsSampMatTextPreset(UINT w, UINT h, DWORD fmt) {
-    return IsColorRTFormat(fmt) &&
-           IsPowerOfTwo(w) && IsPowerOfTwo(h) &&
-           w >= 32 && h >= 32 && w <= 512 && h <= 512;
-}
-
-static bool CanLogGeneral() {
-    int cur = g_logCount.load();
-    if (cur >= g_cfg.maxBypassLogs) return false;
-    return g_logCount.fetch_add(1) < g_cfg.maxBypassLogs;
-}
-
-static bool CanLogWorldHit() {
-    int cur = g_worldHitLogs.load();
-    if (cur >= g_cfg.maxBypassLogs) return false;
-    return g_worldHitLogs.fetch_add(1) < g_cfg.maxBypassLogs;
-}
-
-static void RefreshBackBufferInfo(IDirect3DDevice9* self) {
-    if (!g_bbDirty.load()) return;
-    DWORD now = GetTickCount();
-    if (static_cast<DWORD>(now - g_lastBBTryTick.load()) < 500) return;
-    g_lastBBTryTick.store(now);
-
+static void UpdateBackbufferInfo(IDirect3DDevice9* dev) {
     IDirect3DSurface9* bb = nullptr;
-    if (SUCCEEDED(self->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
-        D3DSURFACE_DESC desc{};
-        if (SUCCEEDED(bb->GetDesc(&desc))) {
-            g_bbW.store(desc.Width);
-            g_bbH.store(desc.Height);
-            g_bbFmt.store(static_cast<DWORD>(desc.Format));
-            g_bbDirty.store(false);
-            WriteLog("INFO: BB=%ux%u(f=%u) | Mode=%d OffscreenPatch=%d WorldPatch=%d NoCull=%d TexOnly=%d",
-                     desc.Width, desc.Height, static_cast<unsigned int>(desc.Format),
-                     g_cfg.mode, g_cfg.patchOffscreen ? 1 : 0, g_cfg.patchWorld ? 1 : 0,
-                     g_cfg.forceNoCullWorld ? 1 : 0, g_cfg.worldTexOnly ? 1 : 0);
+    if (SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) {
+        D3DSURFACE_DESC sd{};
+        if (SUCCEEDED(bb->GetDesc(&sd))) {
+            g_bbW   = sd.Width;
+            g_bbH   = sd.Height;
+            g_bbFmt = sd.Format;
         }
-        SafeRelease(bb);
+        bb->Release();
     }
 }
 
-static UINT GetVSVersionMajor(IDirect3DVertexShader9* vs) {
+static uint32_t GetVSVersionMajor(IDirect3DVertexShader9* vs) {
     if (!vs) return 0;
+    uintptr_t key = reinterpret_cast<uintptr_t>(vs);
+
+    EnterCriticalSection(&g_stateCs);
+    auto it = g_vsVerCache.find(key);
+    if (it != g_vsVerCache.end()) {
+        uint32_t cached = it->second;
+        LeaveCriticalSection(&g_stateCs);
+        return cached;
+    }
+    LeaveCriticalSection(&g_stateCs);
+
+    uint32_t major = 0;
     UINT sz = 0;
-    if (FAILED(vs->GetFunction(nullptr, &sz)) || sz < 4 || sz > 65536) return 0;
-    std::vector<uint8_t> buf(sz);
-    if (FAILED(vs->GetFunction(buf.data(), &sz))) return 0;
-    DWORD token = 0;
-    std::memcpy(&token, buf.data(), sizeof(DWORD));
-    return (token >> 8) & 0xFF;
+    if (SUCCEEDED(vs->GetFunction(nullptr, &sz)) && sz >= sizeof(DWORD)) {
+        std::vector<BYTE> buf(sz);
+        if (SUCCEEDED(vs->GetFunction(buf.data(), &sz))) {
+            DWORD tok = *reinterpret_cast<const DWORD*>(buf.data());
+            major = D3DSHADER_VERSION_MAJOR(tok);
+        }
+    }
+
+    EnterCriticalSection(&g_stateCs);
+    if (g_vsVerCache.size() > 2048) g_vsVerCache.clear();
+    g_vsVerCache[key] = major;
+    LeaveCriticalSection(&g_stateCs);
+    return major;
 }
 
-// Compile ps_3_0 passthrough sederhana secara dinamis (untuk Mode=2 + VS 3.0)
-static IDirect3DPixelShader9* GetOrCreateFallbackPS3(IDirect3DDevice9* self) {
-    if (g_fallbackPS3 && g_fallbackPSDev == self) return g_fallbackPS3;
-    if (g_fallbackPS3 && g_fallbackPSDev != self) {
-        SafeRelease(g_fallbackPS3);
-        g_fallbackPSDev = nullptr;
-        g_triedCompilePS3 = false;
-    }
-    if (g_triedCompilePS3) return nullptr;
-    g_triedCompilePS3 = true;
+static void EnsureFallbackPS3(IDirect3DDevice9* dev) {
+    if (g_ps3InitTried) return;
+    g_ps3InitTried = true;
 
     HMODULE hComp = LoadLibraryA("d3dcompiler_47.dll");
     if (!hComp) hComp = LoadLibraryA("d3dcompiler_43.dll");
     if (!hComp) {
-        WriteLog("WARN: d3dcompiler_47/43.dll tidak ditemukan; fallback ps_3_0 dinonaktifkan.");
-        return nullptr;
+        LogFmt("PS3_INIT FAILED: d3dcompiler_47/43.dll not found");
+        return;
     }
 
-    auto compileFn = reinterpret_cast<D3DCompile_t>(
-        reinterpret_cast<void*>(GetProcAddress(hComp, "D3DCompile")));
-    if (!compileFn) {
-        WriteLog("WARN: D3DCompile tidak ditemukan di d3dcompiler.");
-        return nullptr;
+    auto fnCompile = reinterpret_cast<PFN_D3DCompile>(GetProcAddress(hComp, "D3DCompile"));
+    if (!fnCompile) {
+        LogFmt("PS3_INIT FAILED: D3DCompile export missing");
+        return;
     }
 
-    static const char kHLSL[] =
-        "sampler2D s0 : register(s0);\n"
-        "float4 main(float2 uv : TEXCOORD0) : COLOR0 { return tex2D(s0, uv); }\n";
-
-    void* rawBlob = nullptr;
-    void* rawErr = nullptr;
-    HRESULT hr = compileFn(kHLSL, sizeof(kHLSL) - 1, "mattext_ps3", nullptr, nullptr,
-                           "main", "ps_3_0", 0, 0, &rawBlob, &rawErr);
-    if (rawErr) {
-        reinterpret_cast<MiniBlob*>(rawErr)->vtbl->Release(rawErr);
-    }
-    if (FAILED(hr) || !rawBlob) {
-        WriteLog("WARN: Gagal compile fallback ps_3_0 (hr=0x%08X).", static_cast<unsigned int>(hr));
-        return nullptr;
-    }
-
-    auto* blob = reinterpret_cast<MiniBlob*>(rawBlob);
-    const void* code = blob->vtbl->GetBufferPointer(rawBlob);
-    SIZE_T sz = blob->vtbl->GetBufferSize(rawBlob);
-    if (code && sz >= 4) {
-        hr = self->CreatePixelShader(reinterpret_cast<const DWORD*>(code), &g_fallbackPS3);
-        if (SUCCEEDED(hr) && g_fallbackPS3) {
-            g_fallbackPSDev = self;
-            WriteLog("OK: Fallback ps_3_0 passthrough siap (dev=0x%08X).",
-                     static_cast<unsigned int>(reinterpret_cast<uintptr_t>(self)));
+    int okCount = 0;
+    for (int stage = 0; stage < 4; ++stage) {
+        char hlsl[256] = {};
+        if (g_cfg.ps3IgnoreVertexColor) {
+            std::snprintf(hlsl, sizeof(hlsl),
+                "sampler2D sTex : register(s%d);\n"
+                "float4 main(float2 uv : TEXCOORD0) : COLOR0 { return tex2D(sTex, uv); }\n",
+                stage);
         } else {
-            WriteLog("WARN: CreatePixelShader fallback ps_3_0 gagal (hr=0x%08X).",
-                     static_cast<unsigned int>(hr));
-            g_fallbackPS3 = nullptr;
+            std::snprintf(hlsl, sizeof(hlsl),
+                "sampler2D sTex : register(s%d);\n"
+                "float4 main(float2 uv : TEXCOORD0, float4 col : COLOR0) : COLOR0 { return tex2D(sTex, uv) * col; }\n",
+                stage);
         }
+
+        ID3DBlob_Min* code = nullptr;
+        ID3DBlob_Min* errs = nullptr;
+        HRESULT hr = fnCompile(hlsl, std::strlen(hlsl), "fb_ps3", nullptr, nullptr,
+                               "main", "ps_3_0", 0, 0, &code, &errs);
+        if (SUCCEEDED(hr) && code) {
+            hr = dev->CreatePixelShader(reinterpret_cast<const DWORD*>(code->GetBufferPointer()),
+                                        &g_fallbackPS3[stage]);
+            if (SUCCEEDED(hr)) {
+                ++okCount;
+            } else {
+                LogFmt("PS3_INIT CreatePixelShader(s%d) hr=0x%08X", stage, static_cast<unsigned>(hr));
+            }
+        } else {
+            const char* msg = (errs && errs->GetBufferPointer())
+                ? static_cast<const char*>(errs->GetBufferPointer())
+                : "unknown";
+            LogFmt("PS3_INIT D3DCompile(s%d) hr=0x%08X err=%s", stage, static_cast<unsigned>(hr), msg);
+        }
+        if (code) code->Release();
+        if (errs) errs->Release();
     }
-    blob->vtbl->Release(rawBlob);
-    return g_fallbackPS3;
+    LogFmt("PS3_INIT OK (%d/4 shaders, ignoreVertexColor=%d)", okCount, g_cfg.ps3IgnoreVertexColor);
 }
 
-// Dump tekstur RT ke BMP 24-bit (di-composite di atas ungu gelap 128,0,128)
-static void DumpSurfaceStatsAndBmp(IDirect3DDevice9* self, IDirect3DSurface9* rtSurf,
-                                   const RTStat& st, bool allowFileWrite) {
-    D3DSURFACE_DESC desc{};
-    if (FAILED(rtSurf->GetDesc(&desc))) return;
-    if (!IsColorRTFormat(static_cast<DWORD>(desc.Format))) return;
-    if (desc.MultiSampleType != D3DMULTISAMPLE_NONE) return;
-    if (desc.Width == 0 || desc.Height == 0 || desc.Width > 1024 || desc.Height > 1024) return;
+// ============================================================================
+// Pixel Analysis & BMP Dump
+// ============================================================================
+static bool SaveSurfaceToBMP(const char* path, UINT w, UINT h, D3DFORMAT fmt,
+                             const uint8_t* bits, int pitch) {
+    FILE* f = nullptr;
+    if (fopen_s(&f, path, "wb") != 0 || !f) return false;
+
+    const uint32_t rowBytes = (w * 3u + 3u) & ~3u;
+    const uint32_t imgSize  = rowBytes * h;
+
+    BITMAPFILEHEADER bfh{};
+    bfh.bfType    = 0x4D42;
+    bfh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+    bfh.bfSize    = bfh.bfOffBits + imgSize;
+
+    BITMAPINFOHEADER bih{};
+    bih.biSize        = sizeof(BITMAPINFOHEADER);
+    bih.biWidth       = static_cast<LONG>(w);
+    bih.biHeight      = static_cast<LONG>(h); // bottom-up
+    bih.biPlanes      = 1;
+    bih.biBitCount    = 24;
+    bih.biCompression = BI_RGB;
+    bih.biSizeImage   = imgSize;
+
+    std::fwrite(&bfh, 1, sizeof(bfh), f);
+    std::fwrite(&bih, 1, sizeof(bih), f);
+
+    std::vector<uint8_t> row(rowBytes, 0);
+    for (int y = static_cast<int>(h) - 1; y >= 0; --y) {
+        const auto* src = reinterpret_cast<const uint32_t*>(bits + static_cast<ptrdiff_t>(y) * pitch);
+        for (UINT x = 0; x < w; ++x) {
+            uint32_t px = src[x];
+            uint8_t b = static_cast<uint8_t>(px & 0xFF);
+            uint8_t g = static_cast<uint8_t>((px >> 8) & 0xFF);
+            uint8_t r = static_cast<uint8_t>((px >> 16) & 0xFF);
+            uint8_t a = static_cast<uint8_t>((px >> 24) & 0xFF);
+            if (fmt == D3DFMT_A8R8G8B8) {
+                // Blend over purple (128,0,128) so black alpha-only text stays visible
+                r = static_cast<uint8_t>((r * a + 128u * (255u - a)) / 255u);
+                g = static_cast<uint8_t>((g * a) / 255u);
+                b = static_cast<uint8_t>((b * a + 128u * (255u - a)) / 255u);
+            }
+            row[x * 3 + 0] = b;
+            row[x * 3 + 1] = g;
+            row[x * 3 + 2] = r;
+        }
+        std::fwrite(row.data(), 1, rowBytes, f);
+    }
+    std::fclose(f);
+    return true;
+}
+
+static void AnalyzeAndMaybeDump(IDirect3DDevice9* dev, IDirect3DSurface9* rtSurf,
+                                uintptr_t texPtr, const TexMeta& meta, uint32_t draws) {
+    D3DSURFACE_DESC sd{};
+    if (FAILED(rtSurf->GetDesc(&sd)) || sd.MultiSampleType != D3DMULTISAMPLE_NONE) {
+        return;
+    }
 
     IDirect3DSurface9* sysSurf = nullptr;
-    if (FAILED(self->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format,
-                                                 D3DPOOL_SYSTEMMEM, &sysSurf, nullptr)) || !sysSurf) {
+    if (FAILED(dev->CreateOffscreenPlainSurface(
+            sd.Width, sd.Height, sd.Format, D3DPOOL_SYSTEMMEM, &sysSurf, nullptr)) || !sysSurf) {
         return;
     }
 
-    HRESULT hrCopy = self->GetRenderTargetData(rtSurf, sysSurf);
-    if (FAILED(hrCopy)) {
-        WriteLog("DIAG_DUMP_FAIL tex=0x%08X %ux%u GetRenderTargetData hr=0x%08X",
-                 static_cast<unsigned int>(st.texPtr), desc.Width, desc.Height,
-                 static_cast<unsigned int>(hrCopy));
-        SafeRelease(sysSurf);
-        return;
-    }
+    if (SUCCEEDED(dev->GetRenderTargetData(rtSurf, sysSurf))) {
+        D3DLOCKED_RECT lr{};
+        if (SUCCEEDED(sysSurf->LockRect(&lr, nullptr, D3DLOCK_READONLY)) && lr.pBits) {
+            const uint8_t* bits = static_cast<const uint8_t*>(lr.pBits);
+            uint32_t total = sd.Width * sd.Height;
+            uint32_t alphaPos = 0, alpha255 = 0, rgbPos = 0;
 
-    D3DLOCKED_RECT lr{};
-    if (FAILED(sysSurf->LockRect(&lr, nullptr, D3DLOCK_READONLY))) {
-        SafeRelease(sysSurf);
-        return;
-    }
-
-    const uint32_t total = desc.Width * desc.Height;
-    uint32_t alphaGt0 = 0;
-    uint32_t alphaEq255 = 0;
-    uint32_t rgbGt0 = 0;
-    const bool hasAlpha = (desc.Format == D3DFMT_A8R8G8B8);
-
-    char bmpName[MAX_PATH] = {};
-    FILE* f = nullptr;
-    LONG stride = ((static_cast<LONG>(desc.Width) * 3) + 3) & ~3;
-    std::vector<uint8_t> row;
-
-    if (allowFileWrite && g_cfg.dumpBmp) {
-        int id = g_dumpCount.fetch_add(1);
-        std::snprintf(bmpName, sizeof(bmpName), "%smattext_dump_%d_%ux%u.bmp",
-                      g_dirPath, id, desc.Width, desc.Height);
-        f = std::fopen(bmpName, "wb");
-        if (f) {
-            BITMAPFILEHEADER bfh{};
-            BITMAPINFOHEADER bih{};
-            bfh.bfType = 0x4D42;
-            bfh.bfOffBits = sizeof(bfh) + sizeof(bih);
-            bfh.bfSize = bfh.bfOffBits + static_cast<DWORD>(stride * desc.Height);
-            bih.biSize = sizeof(bih);
-            bih.biWidth = static_cast<LONG>(desc.Width);
-            bih.biHeight = -static_cast<LONG>(desc.Height);
-            bih.biPlanes = 1;
-            bih.biBitCount = 24;
-            bih.biCompression = BI_RGB;
-            std::fwrite(&bfh, 1, sizeof(bfh), f);
-            std::fwrite(&bih, 1, sizeof(bih), f);
-            row.assign(static_cast<size_t>(stride), 0);
-        }
-    }
-
-    for (UINT y = 0; y < desc.Height; ++y) {
-        const uint8_t* src = static_cast<const uint8_t*>(lr.pBits) + y * lr.Pitch;
-        for (UINT x = 0; x < desc.Width; ++x) {
-            const uint8_t b = src[x * 4 + 0];
-            const uint8_t g = src[x * 4 + 1];
-            const uint8_t r = src[x * 4 + 2];
-            const uint8_t a = hasAlpha ? src[x * 4 + 3] : 255;
-
-            if (a > 0) ++alphaGt0;
-            if (a == 255) ++alphaEq255;
-            if (r > 0 || g > 0 || b > 0) ++rgbGt0;
-
-            if (f) {
-                row[x * 3 + 0] = static_cast<uint8_t>((b * a + 128 * (255 - a)) / 255);
-                row[x * 3 + 1] = static_cast<uint8_t>((g * a + 0   * (255 - a)) / 255);
-                row[x * 3 + 2] = static_cast<uint8_t>((r * a + 128 * (255 - a)) / 255);
-            }
-        }
-        if (f) {
-            std::fwrite(row.data(), 1, static_cast<size_t>(stride), f);
-        }
-    }
-
-    if (f) std::fclose(f);
-    sysSurf->UnlockRect();
-    SafeRelease(sysSurf);
-
-    WriteLog("RT_BAKED tex=0x%08X %ux%u(f=%u,samp=%d) draws=%u alpha>0=%u/%u alpha255=%u rgb>0=%u%s%s",
-             static_cast<unsigned int>(st.texPtr), desc.Width, desc.Height,
-             static_cast<unsigned int>(desc.Format), st.sampPreset ? 1 : 0,
-             st.drawCount, alphaGt0, total, alphaEq255, rgbGt0,
-             f ? " bmp=" : "", f ? bmpName : "");
-}
-
-// =========================
-// Inti Tambalan Draw (OFFSCREEN_RT & WORLD_RT)
-// =========================
-template <typename CallOrigFn>
-static HRESULT ExecutePatchedDraw(
-    IDirect3DDevice9* self,
-    const char* tag,
-    UINT primCount,
-    UINT numVerts,
-    CallOrigFn&& callOrig)
-{
-    RefreshBackBufferInfo(self);
-    const UINT bbW = g_bbW.load();
-    const UINT bbH = g_bbH.load();
-
-    bool isOffscreen = false;
-    bool isColorRT = false;
-    bool isTrackedSelfRT = false;
-    UINT rtW = 0, rtH = 0;
-    DWORD rtFmt = 0;
-    uintptr_t rtSurfKey = 0;
-
-    IDirect3DSurface9* rt = nullptr;
-    if (SUCCEEDED(self->GetRenderTarget(0, &rt)) && rt) {
-        rtSurfKey = reinterpret_cast<uintptr_t>(rt);
-        D3DSURFACE_DESC rd{};
-        if (SUCCEEDED(rt->GetDesc(&rd))) {
-            rtW = rd.Width;
-            rtH = rd.Height;
-            rtFmt = static_cast<DWORD>(rd.Format);
-            isColorRT = IsColorRTFormat(rtFmt);
-            if (bbW > 0 && bbH > 0 && (rtW != bbW || rtH != bbH)) {
-                isOffscreen = true;
-            }
-        }
-        SafeRelease(rt);
-    }
-
-    if (isOffscreen && isColorRT) {
-        std::lock_guard<std::mutex> lock(g_rtMtx);
-        auto it = g_rtStats.find(rtSurfKey);
-        if (it != g_rtStats.end()) {
-            it->second.drawCount++;
-            isTrackedSelfRT = true;
-        }
-        g_totalOffscreenDraws.fetch_add(1);
-    }
-
-    uintptr_t tex0Ptr = 0;
-    bool isMatTextWorldHit = false;
-    UINT texW = 0, texH = 0;
-    DWORD texFmt = 0;
-
-    if (!isOffscreen) {
-        IDirect3DBaseTexture9* baseTex = nullptr;
-        if (SUCCEEDED(self->GetTexture(0, &baseTex)) && baseTex) {
-            tex0Ptr = reinterpret_cast<uintptr_t>(baseTex);
-            {
-                std::lock_guard<std::mutex> lock(g_rtMtx);
-                if (g_trackedTexs.find(tex0Ptr) != g_trackedTexs.end()) {
-                    isMatTextWorldHit = true;
+            for (UINT y = 0; y < sd.Height; ++y) {
+                const auto* row = reinterpret_cast<const uint32_t*>(bits + static_cast<ptrdiff_t>(y) * lr.Pitch);
+                for (UINT x = 0; x < sd.Width; ++x) {
+                    uint32_t px = row[x];
+                    uint8_t a = static_cast<uint8_t>((px >> 24) & 0xFF);
+                    if (a > 0) ++alphaPos;
+                    if (a == 255) ++alpha255;
+                    if ((px & 0x00FFFFFFu) != 0) ++rgbPos;
                 }
             }
-            if (isMatTextWorldHit && baseTex->GetType() == D3DRTYPE_TEXTURE) {
-                D3DSURFACE_DESC td{};
-                if (SUCCEEDED(static_cast<IDirect3DTexture9*>(baseTex)->GetLevelDesc(0, &td))) {
-                    texW = td.Width;
-                    texH = td.Height;
-                    texFmt = static_cast<DWORD>(td.Format);
-                }
+
+            if (g_bakedLogs.fetch_add(1) < g_cfg.maxBakedLogs) {
+                LogFmt("RT_BAKED tex=0x%08X %ux%u(f=%u,samp=%d) draws=%u alpha>0=%u/%u alpha255=%u rgb>0=%u",
+                       static_cast<unsigned>(texPtr), sd.Width, sd.Height,
+                       static_cast<unsigned>(sd.Format), meta.fromSamp ? 1 : 0,
+                       draws, alphaPos, total, alpha255, rgbPos);
             }
-            SafeRelease(baseTex);
-        }
-    }
 
-    if (!isOffscreen && !isMatTextWorldHit) {
-        return callOrig();
-    }
-
-    const bool doPatch = (g_cfg.mode >= 1) && (
-        (isOffscreen && isColorRT && g_cfg.patchOffscreen && isTrackedSelfRT) ||
-        (isMatTextWorldHit && g_cfg.patchWorld)
-    );
-
-    const bool logOff = isOffscreen && CanLogGeneral();
-    const bool logHit = isMatTextWorldHit && CanLogWorldHit();
-    if (isMatTextWorldHit) g_totalWorldHits.fetch_add(1);
-
-    DWORD origCW = 0x0F, origScissor = 0, origStencil = 0, origZ = 0, origCull = 0;
-    DWORD origLight = 0, origFog = 0;
-    DWORD origAT = 0, origARef = 0, origAFunc = 0;
-    DWORD origAB = 0, origSrcB = 0, origDstB = 0;
-    DWORD origCOp = 0, origCA1 = 0, origCA2 = 0;
-    DWORD origAOp = 0, origAA1 = 0, origAA2 = 0;
-
-    IDirect3DPixelShader9* origPS = nullptr;
-    IDirect3DVertexShader9* origVS = nullptr;
-    UINT vsMajor = 0;
-    DWORD fvf = 0;
-
-    if (doPatch || logOff || logHit) {
-        self->GetRenderState(D3DRS_COLORWRITEENABLE, &origCW);
-        self->GetRenderState(D3DRS_SCISSORTESTENABLE, &origScissor);
-        self->GetRenderState(D3DRS_STENCILENABLE, &origStencil);
-        self->GetRenderState(D3DRS_ZENABLE, &origZ);
-        self->GetRenderState(D3DRS_CULLMODE, &origCull);
-        self->GetRenderState(D3DRS_LIGHTING, &origLight);
-        self->GetRenderState(D3DRS_FOGENABLE, &origFog);
-        self->GetRenderState(D3DRS_ALPHATESTENABLE, &origAT);
-        self->GetRenderState(D3DRS_ALPHAREF, &origARef);
-        self->GetRenderState(D3DRS_ALPHAFUNC, &origAFunc);
-        self->GetRenderState(D3DRS_ALPHABLENDENABLE, &origAB);
-        self->GetRenderState(D3DRS_SRCBLEND, &origSrcB);
-        self->GetRenderState(D3DRS_DESTBLEND, &origDstB);
-        self->GetTextureStageState(0, D3DTSS_COLOROP, &origCOp);
-        self->GetTextureStageState(0, D3DTSS_COLORARG1, &origCA1);
-        self->GetTextureStageState(0, D3DTSS_COLORARG2, &origCA2);
-        self->GetTextureStageState(0, D3DTSS_ALPHAOP, &origAOp);
-        self->GetTextureStageState(0, D3DTSS_ALPHAARG1, &origAA1);
-        self->GetTextureStageState(0, D3DTSS_ALPHAARG2, &origAA2);
-        self->GetPixelShader(&origPS);
-        self->GetVertexShader(&origVS);
-        self->GetFVF(&fvf);
-        if (origVS) vsMajor = GetVSVersionMajor(origVS);
-    }
-
-    bool mCW = false, mScissor = false, mStencil = false, mZ = false, mCull = false;
-    bool mLight = false, mFog = false, mAT = false, mAB = false, mTSS = false, mPS = false;
-    const char* psAction = "KEEP";
-
-    if (doPatch) {
-        if (origCW != 0x0F) { self->SetRenderState(D3DRS_COLORWRITEENABLE, 0x0F); mCW = true; }
-        if (origScissor)    { self->SetRenderState(D3DRS_SCISSORTESTENABLE, FALSE); mScissor = true; }
-
-        if (isOffscreen) {
-            if (origStencil) { self->SetRenderState(D3DRS_STENCILENABLE, FALSE); mStencil = true; }
-            if (origZ != D3DZB_FALSE) { self->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE); mZ = true; }
-            if (origCull != D3DCULL_NONE) { self->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE); mCull = true; }
-            if (origLight) { self->SetRenderState(D3DRS_LIGHTING, FALSE); mLight = true; }
-            if (origFog)   { self->SetRenderState(D3DRS_FOGENABLE, FALSE); mFog = true; }
-            if (origAT)    { self->SetRenderState(D3DRS_ALPHATESTENABLE, FALSE); mAT = true; }
-
-            if (origAB && origSrcB == D3DBLEND_ZERO && origDstB == D3DBLEND_ONE) {
-                self->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
-                self->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
-                mAB = true;
-            }
-            if (origCOp == D3DTOP_DISABLE || origAOp == D3DTOP_DISABLE) {
-                self->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
-                self->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-                self->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
-                self->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
-                self->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
-                self->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
-                mTSS = true;
-            }
-        } else {
-            if (g_cfg.forceNoCullWorld && origCull != D3DCULL_NONE) {
-                self->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-                mCull = true;
-            }
-            if (origAT && (origAFunc != D3DCMP_GREATEREQUAL || origARef > 1)) {
-                self->SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL);
-                self->SetRenderState(D3DRS_ALPHAREF, 1);
-                mAT = true;
-            }
-            if (origAB && origSrcB == D3DBLEND_ZERO && origDstB == D3DBLEND_ONE) {
-                self->SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
-                self->SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
-                mAB = true;
-            }
-            if (g_cfg.worldTexOnly) {
-                self->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
-                self->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-                self->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
-                self->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
-                mTSS = true;
-            } else if (origCOp == D3DTOP_DISABLE || origAOp == D3DTOP_DISABLE) {
-                self->SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE);
-                self->SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-                self->SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
-                self->SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
-                self->SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
-                self->SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
-                mTSS = true;
-            }
-        }
-
-        if (origPS != nullptr) {
-            if (!origVS || vsMajor < 3) {
-                if (SUCCEEDED(self->SetPixelShader(nullptr))) {
-                    mPS = true;
-                    psAction = "NULL";
-                }
-            } else if (g_cfg.mode >= 2) {
-                IDirect3DPixelShader9* fbPS = GetOrCreateFallbackPS3(self);
-                if (fbPS && SUCCEEDED(self->SetPixelShader(fbPS))) {
-                    mPS = true;
-                    psAction = "FB_PS3";
-                } else {
-                    psAction = "VS3_NO_FB";
+            bool isRgbZero = (sd.Format == D3DFMT_A8R8G8B8 && rgbPos == 0 && alphaPos > 0);
+            bool doDump = false;
+            if (isRgbZero) {
+                if (g_rgbZeroDumps.load() < g_cfg.maxRgbZeroDumps) {
+                    g_rgbZeroDumps.fetch_add(1);
+                    doDump = true;
                 }
             } else {
-                psAction = "VS3_SKIP_NULL";
+                if (g_normalDumps.load() < g_cfg.maxNormalDumps) {
+                    g_normalDumps.fetch_add(1);
+                    doDump = true;
+                }
             }
+
+            if (doDump) {
+                uint32_t idx = g_dumpIdx.fetch_add(1);
+                char path[MAX_PATH] = {};
+                std::snprintf(path, sizeof(path), "%smattext_dump_%u_%ux%u_f%u%s.bmp",
+                              g_baseDir.c_str(), idx, sd.Width, sd.Height,
+                              static_cast<unsigned>(sd.Format), isRgbZero ? "_rgb0" : "");
+                if (SaveSurfaceToBMP(path, sd.Width, sd.Height, sd.Format, bits, lr.Pitch)) {
+                    LogFmt("RT_DUMP saved %s", path);
+                }
+            }
+            sysSurf->UnlockRect();
+        }
+    }
+    sysSurf->Release();
+}
+
+// ============================================================================
+// Draw Execution & Validation
+// ============================================================================
+static HRESULT ExecutePatchedDraw(IDirect3DDevice9* self, const char* drawTag, bool isIndexed,
+                                  D3DPRIMITIVETYPE type, INT baseVert, UINT minVert,
+                                  UINT numVerts, UINT startIndexOrVert, UINT primCount) {
+    auto CallOrig = [&]() -> HRESULT {
+        return isIndexed
+            ? g_oDIP(self, type, baseVert, minVert, numVerts, startIndexOrVert, primCount)
+            : g_oDP(self, type, startIndexOrVert, primCount);
+    };
+
+    if (!g_cfg.enabled || g_inDraw) {
+        return CallOrig();
+    }
+    g_inDraw = true;
+
+    // ------------------------------------------------------------------------
+    // Case A: Offscreen baking on a candidate RT (f=21/22, samp=1, 128..512 POT)
+    // ------------------------------------------------------------------------
+    if (g_currentRT != 0) {
+        ++g_currentRTDraws;
+        g_offscreenDraws.fetch_add(1);
+
+        IDirect3DPixelShader9*  origPS = nullptr;
+        IDirect3DVertexShader9* origVS = nullptr;
+        self->GetPixelShader(&origPS);
+        self->GetVertexShader(&origVS);
+        uint32_t vsMajor = GetVSVersionMajor(origVS);
+
+        const char* action = "PS=KEEP";
+        bool psChanged = false;
+
+        if (g_cfg.offscreenPatch && g_cfg.mode != 0 && origPS != nullptr) {
+            if (vsMajor >= 3) {
+                if (g_cfg.mode == 2) {
+                    EnsureFallbackPS3(self);
+                    if (g_fallbackPS3[0]) {
+                        self->SetPixelShader(g_fallbackPS3[0]);
+                        psChanged = true;
+                        action = "PS=1->FB_PS3(s0)";
+                    } else {
+                        action = "PS=1->FB_PS3_MISSING";
+                    }
+                } else {
+                    action = "PS=1->VS3_SKIP_NULL";
+                }
+            } else {
+                self->SetPixelShader(nullptr);
+                psChanged = true;
+                action = "PS=1->NULL";
+            }
+        }
+
+        if (g_offscreenLogs.fetch_add(1) < g_cfg.maxOffscreenLogs) {
+            DWORD fvf = 0, ab = 0, at = 0, z = 0;
+            self->GetFVF(&fvf);
+            self->GetRenderState(D3DRS_ALPHABLENDENABLE, &ab);
+            self->GetRenderState(D3DRS_ALPHATESTENABLE, &at);
+            self->GetRenderState(D3DRS_ZENABLE, &z);
+            LogFmt("OFFSCREEN_RT[%s] tex=0x%08X %s VS=%d(v%u) FVF=0x%X AB=%u AT=%u Z=%u prim=%u",
+                   drawTag, static_cast<unsigned>(g_currentRT), action,
+                   origVS ? 1 : 0, vsMajor, static_cast<unsigned>(fvf),
+                   ab, at, z, primCount);
+        }
+
+        HRESULT hr = CallOrig();
+        if (psChanged) self->SetPixelShader(origPS);
+        if (origPS) origPS->Release();
+        if (origVS) origVS->Release();
+        g_inDraw = false;
+        return hr;
+    }
+
+    // ------------------------------------------------------------------------
+    // Case B: World RT (backbuffer or full-res scene pass) -> scan stage 0..3
+    // ------------------------------------------------------------------------
+    if (g_isWorldRT && g_trackedCount.load() > 0) {
+        int       hitStage = -1;
+        uintptr_t hitPtr   = 0;
+        TexMeta   hitMeta{};
+
+        for (DWORD stage = 0; stage < 4; ++stage) {
+            IDirect3DBaseTexture9* baseTex = nullptr;
+            if (FAILED(self->GetTexture(stage, &baseTex)) || !baseTex) continue;
+
+            uintptr_t ptr = reinterpret_cast<uintptr_t>(baseTex);
+            TexMeta meta{};
+            bool found = false;
+
+            EnterCriticalSection(&g_stateCs);
+            auto it = g_trackedTexs.find(ptr);
+            if (it != g_trackedTexs.end()) {
+                meta = it->second;
+                found = true;
+            }
+            LeaveCriticalSection(&g_stateCs);
+
+            if (!found) {
+                baseTex->Release();
+                continue;
+            }
+
+            // Validate type, dimensions, format, and D3DUSAGE_RENDERTARGET
+            D3DSURFACE_DESC td{};
+            D3DRESOURCETYPE rtype = baseTex->GetType();
+            bool valid = false;
+            if (rtype == D3DRTYPE_TEXTURE) {
+                IDirect3DTexture9* tex2d = nullptr;
+                if (SUCCEEDED(baseTex->QueryInterface(IID_IDirect3DTexture9,
+                                                      reinterpret_cast<void**>(&tex2d))) && tex2d) {
+                    if (SUCCEEDED(tex2d->GetLevelDesc(0, &td))) {
+                        bool usageOk = (td.Usage & D3DUSAGE_RENDERTARGET) != 0;
+                        if (td.Width == meta.w && td.Height == meta.h && td.Format == meta.fmt && usageOk) {
+                            valid = true;
+                        }
+                    }
+                    tex2d->Release();
+                }
+            }
+
+            if (!valid) {
+                EnterCriticalSection(&g_stateCs);
+                g_trackedTexs.erase(ptr);
+                g_trackedCount.store(static_cast<uint32_t>(g_trackedTexs.size()));
+                LeaveCriticalSection(&g_stateCs);
+
+                g_staleEvicted.fetch_add(1);
+                if (g_evictLogs.fetch_add(1) < g_cfg.maxEvictLogs) {
+                    LogFmt("STALE_EVICT[%s] stage=%u tex=0x%08X baked=%ux%u(f=%u) now=%ux%u(f=%u,usage=0x%X,type=%u)",
+                           drawTag, stage, static_cast<unsigned>(ptr),
+                           meta.w, meta.h, static_cast<unsigned>(meta.fmt),
+                           td.Width, td.Height, static_cast<unsigned>(td.Format),
+                           static_cast<unsigned>(td.Usage), static_cast<unsigned>(rtype));
+                }
+                baseTex->Release();
+                continue;
+            }
+
+            hitStage = static_cast<int>(stage);
+            hitPtr   = ptr;
+            hitMeta  = meta;
+            baseTex->Release();
+            break;
+        }
+
+        if (hitStage >= 0) {
+            g_worldHits.fetch_add(1);
+
+            IDirect3DPixelShader9*  origPS = nullptr;
+            IDirect3DVertexShader9* origVS = nullptr;
+            self->GetPixelShader(&origPS);
+            self->GetVertexShader(&origVS);
+            uint32_t vsMajor = GetVSVersionMajor(origVS);
+
+            const char* action = "PS=KEEP";
+            bool psChanged = false;
+            char actionBuf[48] = {};
+
+            if (g_cfg.mode != 0 && origPS != nullptr) {
+                if (vsMajor >= 3) {
+                    if (g_cfg.mode == 2) {
+                        EnsureFallbackPS3(self);
+                        if (g_fallbackPS3[hitStage]) {
+                            self->SetPixelShader(g_fallbackPS3[hitStage]);
+                            psChanged = true;
+                            std::snprintf(actionBuf, sizeof(actionBuf), "PS=1->FB_PS3(s%d)", hitStage);
+                            action = actionBuf;
+                        } else {
+                            action = "PS=1->FB_PS3_MISSING";
+                        }
+                    } else {
+                        action = "PS=1->VS3_SKIP_NULL";
+                    }
+                } else {
+                    self->SetPixelShader(nullptr);
+                    psChanged = true;
+                    action = "PS=1->NULL";
+                }
+            } else if (origPS == nullptr) {
+                action = "PS=0(FFP)";
+            }
+
+            if (g_worldHitLogs.fetch_add(1) < g_cfg.maxWorldHitLogs) {
+                DWORD fvf = 0, ab = 0, at = 0, z = 0;
+                self->GetFVF(&fvf);
+                self->GetRenderState(D3DRS_ALPHABLENDENABLE, &ab);
+                self->GetRenderState(D3DRS_ALPHATESTENABLE, &at);
+                self->GetRenderState(D3DRS_ZENABLE, &z);
+                LogFmt("WORLD_RT_HIT[%s] stage=%d tex=0x%08X(%ux%u,f=%u) %s VS=%d(v%u) FVF=0x%X AB=%u AT=%u Z=%u prim=%u",
+                       drawTag, hitStage, static_cast<unsigned>(hitPtr),
+                       hitMeta.w, hitMeta.h, static_cast<unsigned>(hitMeta.fmt),
+                       action, origVS ? 1 : 0, vsMajor,
+                       static_cast<unsigned>(fvf), ab, at, z, primCount);
+            }
+
+            HRESULT hr = CallOrig();
+            if (psChanged) self->SetPixelShader(origPS);
+            if (origPS) origPS->Release();
+            if (origVS) origVS->Release();
+            g_inDraw = false;
+            return hr;
         }
     }
 
-    HRESULT hr = callOrig();
-
-    if (mPS)      self->SetPixelShader(origPS);
-    if (mCW)      self->SetRenderState(D3DRS_COLORWRITEENABLE, origCW);
-    if (mScissor) self->SetRenderState(D3DRS_SCISSORTESTENABLE, origScissor);
-    if (mStencil) self->SetRenderState(D3DRS_STENCILENABLE, origStencil);
-    if (mZ)       self->SetRenderState(D3DRS_ZENABLE, origZ);
-    if (mCull)    self->SetRenderState(D3DRS_CULLMODE, origCull);
-    if (mLight)   self->SetRenderState(D3DRS_LIGHTING, origLight);
-    if (mFog)     self->SetRenderState(D3DRS_FOGENABLE, origFog);
-    if (mAT) {
-        self->SetRenderState(D3DRS_ALPHATESTENABLE, origAT);
-        self->SetRenderState(D3DRS_ALPHAFUNC, origAFunc);
-        self->SetRenderState(D3DRS_ALPHAREF, origARef);
-    }
-    if (mAB) {
-        self->SetRenderState(D3DRS_ALPHABLENDENABLE, origAB);
-        self->SetRenderState(D3DRS_SRCBLEND, origSrcB);
-        self->SetRenderState(D3DRS_DESTBLEND, origDstB);
-    }
-    if (mTSS) {
-        self->SetTextureStageState(0, D3DTSS_COLOROP, origCOp);
-        self->SetTextureStageState(0, D3DTSS_COLORARG1, origCA1);
-        self->SetTextureStageState(0, D3DTSS_COLORARG2, origCA2);
-        self->SetTextureStageState(0, D3DTSS_ALPHAOP, origAOp);
-        self->SetTextureStageState(0, D3DTSS_ALPHAARG1, origAA1);
-        self->SetTextureStageState(0, D3DTSS_ALPHAARG2, origAA2);
-    }
-
-    if (logHit) {
-        WriteLog("WORLD_RT_HIT[%s] hr=0x%08X tex=0x%08X(%ux%u,f=%u) RT=%ux%u PS=%d->%s VS=%d(v%u) FVF=0x%X CW=0x%X AT=%u(ref=%u,fn=%u) AB=%u(%u,%u) CULL=%u prim=%u,v=%u",
-                 tag, static_cast<unsigned int>(hr),
-                 static_cast<unsigned int>(tex0Ptr), texW, texH, static_cast<unsigned int>(texFmt),
-                 rtW, rtH, origPS ? 1 : 0, psAction, origVS ? 1 : 0, vsMajor,
-                 static_cast<unsigned int>(fvf), static_cast<unsigned int>(origCW),
-                 origAT, origARef, origAFunc, origAB, origSrcB, origDstB, origCull,
-                 primCount, numVerts);
-    } else if (logOff) {
-        WriteLog("OFFSCREEN_RT[%s] hr=0x%08X RT=%ux%u(f=%u) PS=%d->%s VS=%d(v%u) FVF=0x%X CW=0x%X Z=%u SC=%u ST=%u AT=%u AB=%u(%u,%u) CULL=%u prim=%u,v=%u",
-                 tag, static_cast<unsigned int>(hr),
-                 rtW, rtH, static_cast<unsigned int>(rtFmt),
-                 origPS ? 1 : 0, psAction, origVS ? 1 : 0, vsMajor,
-                 static_cast<unsigned int>(fvf), static_cast<unsigned int>(origCW),
-                 origZ, origScissor, origStencil, origAT, origAB, origSrcB, origDstB, origCull,
-                 primCount, numVerts);
-    }
-
-    SafeRelease(origPS);
-    SafeRelease(origVS);
+    HRESULT hr = CallOrig();
+    g_inDraw = false;
     return hr;
 }
 
-// =========================
-// Hook Functions
-// =========================
-static HRESULT STDMETHODCALLTYPE HookReset(
-    IDirect3DDevice9* self, D3DPRESENT_PARAMETERS* pParams)
-{
-    OrigVtbl orig = GetOrigForObject(self);
-    auto origFn = reinterpret_cast<Reset_t>(orig.fn[0]);
-    if (!origFn) return D3DERR_INVALIDCALL;
+// ============================================================================
+// D3D9 Hooks
+// ============================================================================
+static HRESULT STDMETHODCALLTYPE HookReset(IDirect3DDevice9* self, D3DPRESENT_PARAMETERS* pp) {
+    EnterCriticalSection(&g_stateCs);
+    g_trackedTexs.clear();
+    g_trackedCount.store(0);
+    g_vsVerCache.clear();
+    LeaveCriticalSection(&g_stateCs);
 
-    if (g_inBypass) return origFn(self, pParams);
-    ScopedFlag guard(g_inBypass);
+    g_currentRT      = 0;
+    g_currentRTDraws = 0;
+    g_isWorldRT      = false;
 
-    SafeRelease(g_fallbackPS3);
-    g_fallbackPSDev = nullptr;
-    g_triedCompilePS3 = false;
-    {
-        std::lock_guard<std::mutex> lock(g_rtMtx);
-        g_trackedTexs.clear();
-        g_rtStats.clear();
+    HRESULT hr = g_oReset(self, pp);
+    if (SUCCEEDED(hr)) {
+        UpdateBackbufferInfo(self);
     }
-    g_bbDirty.store(true);
-
-    return origFn(self, pParams);
+    LogFmt("DEVICE_RESET hr=0x%08X bb=%ux%u(f=%u)",
+           static_cast<unsigned>(hr), g_bbW, g_bbH, static_cast<unsigned>(g_bbFmt));
+    return hr;
 }
 
-static HRESULT STDMETHODCALLTYPE HookSetRT(
-    IDirect3DDevice9* self, DWORD rtIndex, IDirect3DSurface9* pRT)
-{
-    OrigVtbl orig = GetOrigForObject(self);
-    auto origFn = reinterpret_cast<SetRenderTarget_t>(orig.fn[1]);
-    if (!origFn) return D3DERR_INVALIDCALL;
-
-    if (g_inBypass || !g_cfg.enabled || rtIndex != 0) {
-        return origFn(self, rtIndex, pRT);
+static HRESULT STDMETHODCALLTYPE HookSetRT(IDirect3DDevice9* self, DWORD rtIndex,
+                                           IDirect3DSurface9* pRenderTarget) {
+    if (rtIndex != 0 || g_inSetRT) {
+        return g_oSetRT(self, rtIndex, pRenderTarget);
     }
-    ScopedFlag guard(g_inBypass);
-    RefreshBackBufferInfo(self);
+    g_inSetRT = true;
 
-    IDirect3DSurface9* prevRT = nullptr;
-    if (SUCCEEDED(self->GetRenderTarget(0, &prevRT)) && prevRT && prevRT != pRT) {
-        RTStat toDump{};
-        bool shouldDump = false;
-        bool writeFile = false;
-        {
-            std::lock_guard<std::mutex> lock(g_rtMtx);
-            auto it = g_rtStats.find(reinterpret_cast<uintptr_t>(prevRT));
-            if (it != g_rtStats.end() && it->second.drawCount > 0 && !it->second.dumped) {
-                it->second.dumped = true;
-                toDump = it->second;
-                shouldDump = true;
-                if (toDump.sampPreset) {
-                    writeFile = (g_dumpCount.load() < g_cfg.maxBmpDumps);
-                } else {
-                    writeFile = (g_dumpCountOther.fetch_add(1) < 2 && g_dumpCount.load() < g_cfg.maxBmpDumps);
-                }
+    if (g_bbW == 0 || g_bbH == 0) {
+        UpdateBackbufferInfo(self);
+    }
+
+    // 1. Finalize previous candidate RT before switching away
+    uintptr_t prevRT    = g_currentRT;
+    uint32_t  prevDraws = g_currentRTDraws;
+    if (prevRT != 0 && prevDraws > 0) {
+        TexMeta meta{};
+        bool shouldAnalyze = false;
+
+        EnterCriticalSection(&g_stateCs);
+        auto it = g_trackedTexs.find(prevRT);
+        if (it != g_trackedTexs.end()) {
+            it->second.draws += prevDraws;
+            meta = it->second;
+            if (!it->second.bakedLogged) {
+                it->second.bakedLogged = true;
+                shouldAnalyze = true;
             }
         }
-        if (shouldDump) {
-            DumpSurfaceStatsAndBmp(self, prevRT, toDump, writeFile);
+        LeaveCriticalSection(&g_stateCs);
+
+        if (shouldAnalyze) {
+            IDirect3DSurface9* prevSurf = nullptr;
+            if (SUCCEEDED(self->GetRenderTarget(0, &prevSurf)) && prevSurf) {
+                IDirect3DTexture9* prevTex = nullptr;
+                if (SUCCEEDED(prevSurf->GetContainer(IID_IDirect3DTexture9,
+                                                     reinterpret_cast<void**>(&prevTex))) && prevTex) {
+                    if (reinterpret_cast<uintptr_t>(prevTex) == prevRT) {
+                        AnalyzeAndMaybeDump(self, prevSurf, prevRT, meta, prevDraws);
+                    }
+                    prevTex->Release();
+                }
+                prevSurf->Release();
+            }
         }
     }
-    SafeRelease(prevRT);
 
-    HRESULT hr = origFn(self, rtIndex, pRT);
+    // 2. Execute original SetRenderTarget
+    HRESULT hr = g_oSetRT(self, rtIndex, pRenderTarget);
 
-    if (SUCCEEDED(hr) && pRT) {
-        D3DSURFACE_DESC desc{};
-        if (SUCCEEDED(pRT->GetDesc(&desc))) {
-            const UINT bbW = g_bbW.load();
-            const UINT bbH = g_bbH.load();
-            const DWORD fmt = static_cast<DWORD>(desc.Format);
-            const bool isOff = (bbW > 0 && bbH > 0) && (desc.Width != bbW || desc.Height != bbH);
+    // 3. Classify the new RT
+    if (SUCCEEDED(hr)) {
+        g_currentRT      = 0;
+        g_currentRTDraws = 0;
+        g_isWorldRT      = false;
 
-            if (isOff && IsColorRTFormat(fmt) && desc.Width >= 16 && desc.Height >= 16 &&
-                desc.Width <= 1024 && desc.Height <= 1024) {
-                IDirect3DTexture9* tex = nullptr;
-                uintptr_t texPtr = 0;
-                if (SUCCEEDED(pRT->GetContainer(GetTex9IID(),
-                                                reinterpret_cast<void**>(&tex))) && tex) {
-                    texPtr = reinterpret_cast<uintptr_t>(tex);
-                    SafeRelease(tex);
-                }
-                if (texPtr != 0) {
-                    std::lock_guard<std::mutex> lock(g_rtMtx);
-                    g_trackedTexs.insert(texPtr);
-                    RTStat& st = g_rtStats[reinterpret_cast<uintptr_t>(pRT)];
-                    st.texPtr = texPtr;
-                    st.w = desc.Width;
-                    st.h = desc.Height;
-                    st.fmt = fmt;
-                    st.sampPreset = IsSampMatTextPreset(desc.Width, desc.Height, fmt);
-                    if (st.drawCount == 0 && CanLogGeneral()) {
-                        WriteLog("RT_TRACK tex=0x%08X surf=0x%08X %ux%u(f=%u,samp=%d)",
-                                 static_cast<unsigned int>(texPtr),
-                                 static_cast<unsigned int>(reinterpret_cast<uintptr_t>(pRT)),
-                                 desc.Width, desc.Height, static_cast<unsigned int>(fmt),
-                                 st.sampPreset ? 1 : 0);
+        if (!pRenderTarget) {
+            g_isWorldRT = true;
+        } else {
+            D3DSURFACE_DESC sd{};
+            if (SUCCEEDED(pRenderTarget->GetDesc(&sd))) {
+                if (g_bbW > 0 && g_bbH > 0 && sd.Width == g_bbW && sd.Height == g_bbH) {
+                    g_isWorldRT = true;
+                } else {
+                    bool fromSamp = IsCalledFromSamp(_ReturnAddress());
+                    if (IsCandidateRT(sd.Width, sd.Height, sd.Format, fromSamp)) {
+                        IDirect3DTexture9* tex = nullptr;
+                        if (SUCCEEDED(pRenderTarget->GetContainer(IID_IDirect3DTexture9,
+                                                                  reinterpret_cast<void**>(&tex))) && tex) {
+                            uintptr_t texPtr = reinterpret_cast<uintptr_t>(tex);
+                            bool newlyTracked = false;
+
+                            EnterCriticalSection(&g_stateCs);
+                            auto it = g_trackedTexs.find(texPtr);
+                            if (it == g_trackedTexs.end()) {
+                                TexMeta m{};
+                                m.w           = sd.Width;
+                                m.h           = sd.Height;
+                                m.fmt         = sd.Format;
+                                m.fromSamp    = fromSamp;
+                                m.draws       = 0;
+                                m.bakedLogged = false;
+                                g_trackedTexs[texPtr] = m;
+                                g_trackedCount.store(static_cast<uint32_t>(g_trackedTexs.size()));
+                                newlyTracked = true;
+                            } else if (it->second.w != sd.Width || it->second.h != sd.Height ||
+                                       it->second.fmt != sd.Format) {
+                                // Address reused by a new RT with different metadata
+                                it->second.w           = sd.Width;
+                                it->second.h           = sd.Height;
+                                it->second.fmt         = sd.Format;
+                                it->second.fromSamp    = fromSamp;
+                                it->second.draws       = 0;
+                                it->second.bakedLogged = false;
+                                newlyTracked = true;
+                            }
+                            LeaveCriticalSection(&g_stateCs);
+
+                            g_currentRT = texPtr;
+                            if (newlyTracked && g_trackLogs.fetch_add(1) < g_cfg.maxBakedLogs) {
+                                LogFmt("RT_TRACK tex=0x%08X %ux%u(f=%u,samp=%d)",
+                                       static_cast<unsigned>(texPtr), sd.Width, sd.Height,
+                                       static_cast<unsigned>(sd.Format), fromSamp ? 1 : 0);
+                            }
+                            tex->Release();
+                        }
                     }
                 }
             }
         }
     }
+
+    g_inSetRT = false;
     return hr;
 }
 
-static HRESULT STDMETHODCALLTYPE HookDP(
-    IDirect3DDevice9* self, D3DPRIMITIVETYPE pt, UINT startVertex, UINT primCount)
-{
-    OrigVtbl orig = GetOrigForObject(self);
-    auto origFn = reinterpret_cast<DrawPrimitive_t>(orig.fn[2]);
-    if (!origFn) return D3DERR_INVALIDCALL;
-    if (g_inBypass || !g_cfg.enabled) return origFn(self, pt, startVertex, primCount);
-
-    ScopedFlag guard(g_inBypass);
-    return ExecutePatchedDraw(self, "DP", primCount, 0, [&]() {
-        return origFn(self, pt, startVertex, primCount);
-    });
+static HRESULT STDMETHODCALLTYPE HookDP(IDirect3DDevice9* self, D3DPRIMITIVETYPE type,
+                                        UINT startVertex, UINT primCount) {
+    return ExecutePatchedDraw(self, "DP", false, type, 0, 0, 0, startVertex, primCount);
 }
 
-static HRESULT STDMETHODCALLTYPE HookDIP(
-    IDirect3DDevice9* self, D3DPRIMITIVETYPE pt, INT baseVertexIndex,
-    UINT minVertexIndex, UINT numVertices, UINT startIndex, UINT primCount)
-{
-    OrigVtbl orig = GetOrigForObject(self);
-    auto origFn = reinterpret_cast<DrawIndexedPrimitive_t>(orig.fn[3]);
-    if (!origFn) return D3DERR_INVALIDCALL;
-    if (g_inBypass || !g_cfg.enabled) {
-        return origFn(self, pt, baseVertexIndex, minVertexIndex, numVertices, startIndex, primCount);
-    }
-
-    ScopedFlag guard(g_inBypass);
-    return ExecutePatchedDraw(self, "DIP", primCount, numVertices, [&]() {
-        return origFn(self, pt, baseVertexIndex, minVertexIndex, numVertices, startIndex, primCount);
-    });
+static HRESULT STDMETHODCALLTYPE HookDIP(IDirect3DDevice9* self, D3DPRIMITIVETYPE type,
+                                         INT baseVert, UINT minVert, UINT numVerts,
+                                         UINT startIndex, UINT primCount) {
+    return ExecutePatchedDraw(self, "DIP", true, type, baseVert, minVert, numVerts, startIndex, primCount);
 }
 
-static HRESULT STDMETHODCALLTYPE HookDPUP(
-    IDirect3DDevice9* self, D3DPRIMITIVETYPE pt, UINT primCount,
-    const void* pVertData, UINT stride)
-{
-    OrigVtbl orig = GetOrigForObject(self);
-    auto origFn = reinterpret_cast<DrawPrimitiveUP_t>(orig.fn[4]);
-    if (!origFn) return D3DERR_INVALIDCALL;
-    if (g_inBypass || !g_cfg.enabled) return origFn(self, pt, primCount, pVertData, stride);
-
-    ScopedFlag guard(g_inBypass);
-    return ExecutePatchedDraw(self, "DPUP", primCount, 0, [&]() {
-        return origFn(self, pt, primCount, pVertData, stride);
-    });
+// ============================================================================
+// Dynamic VTable Chaining & Watcher Thread
+// ============================================================================
+static void* PatchVTableSlot(void** vtbl, size_t idx, void* hookFn) {
+    void* orig = vtbl[idx];
+    DWORD oldProt = 0;
+    if (VirtualProtect(&vtbl[idx], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) {
+        vtbl[idx] = hookFn;
+        VirtualProtect(&vtbl[idx], sizeof(void*), oldProt, &oldProt);
+    }
+    return orig;
 }
 
-static HRESULT STDMETHODCALLTYPE HookDIPUP(
-    IDirect3DDevice9* self, D3DPRIMITIVETYPE pt, UINT minVertexIndex,
-    UINT numVertices, UINT primCount, const void* pIndexData,
-    D3DFORMAT idxFmt, const void* pVertData, UINT stride)
-{
-    OrigVtbl orig = GetOrigForObject(self);
-    auto origFn = reinterpret_cast<DrawIndexedPrimitiveUP_t>(orig.fn[5]);
-    if (!origFn) return D3DERR_INVALIDCALL;
-    if (g_inBypass || !g_cfg.enabled) {
-        return origFn(self, pt, minVertexIndex, numVertices, primCount, pIndexData, idxFmt, pVertData, stride);
+static void CheckAndRefreshHooks(IDirect3DDevice9* dev) {
+    void** vtbl = *reinterpret_cast<void***>(dev);
+    if (!vtbl) return;
+
+    if (vtbl[VTBL_RESET] != reinterpret_cast<void*>(&HookReset)) {
+        void* prev = PatchVTableSlot(vtbl, VTBL_RESET, reinterpret_cast<void*>(&HookReset));
+        g_oReset = reinterpret_cast<PFN_Reset>(prev);
+        LogFmt("HOOK Reset -> oReset=%s", FormatOwnerOffset(prev).c_str());
     }
-
-    ScopedFlag guard(g_inBypass);
-    return ExecutePatchedDraw(self, "DIPUP", primCount, numVertices, [&]() {
-        return origFn(self, pt, minVertexIndex, numVertices, primCount, pIndexData, idxFmt, pVertData, stride);
-    });
-}
-
-// =========================
-// Pemasangan & Restorasi Hook Per-Vtable
-// =========================
-static void EnsureDeviceHooked(IDirect3DDevice9* dev) {
-    void** vtbl = nullptr;
-    if (!SafeGetVtbl(dev, &vtbl)) return;
-
-    void* curFns[6] = {};
-    for (int i = 0; i < 6; ++i) {
-        if (!SafeReadPtrRaw(&vtbl[kHookSlots[i]], &curFns[i])) return;
+    if (vtbl[VTBL_SETRT] != reinterpret_cast<void*>(&HookSetRT)) {
+        void* prev = PatchVTableSlot(vtbl, VTBL_SETRT, reinterpret_cast<void*>(&HookSetRT));
+        g_oSetRT = reinterpret_cast<PFN_SetRT>(prev);
+        LogFmt("HOOK SetRT -> oSetRT=%s", FormatOwnerOffset(prev).c_str());
     }
-
-    uintptr_t vtblKey = reinterpret_cast<uintptr_t>(vtbl);
-    bool isNewVtbl = false;
-    bool devChanged = (dev != g_lastDev || vtbl != g_lastVtbl);
-    bool shouldPatch[6] = {};
-    bool warnWrap[6] = {};
-    void* savedFns[6] = {};
-
-    {
-        std::lock_guard<std::mutex> lock(g_vtblMtx);
-        auto it = g_origByVtbl.find(vtblKey);
-        if (it == g_origByVtbl.end()) {
-            for (int i = 0; i < 6; ++i) {
-                if (curFns[i] == GetHookFuncByIndex(i)) return;
-            }
-            OrigVtbl entry{};
-            for (int i = 0; i < 6; ++i) {
-                entry.fn[i] = curFns[i];
-                savedFns[i] = curFns[i];
-                shouldPatch[i] = true;
-            }
-            g_origByVtbl.emplace(vtblKey, entry);
-            isNewVtbl = true;
-        } else {
-            OrigVtbl& entry = it->second;
-            for (int i = 0; i < 6; ++i) {
-                savedFns[i] = entry.fn[i];
-                if (curFns[i] == savedFns[i]) {
-                    shouldPatch[i] = true;
-                } else if (curFns[i] != GetHookFuncByIndex(i) && !entry.warnedWrap[i]) {
-                    entry.warnedWrap[i] = true;
-                    warnWrap[i] = true;
-                }
-            }
-        }
+    if (vtbl[VTBL_DRAWPRIMITIVE] != reinterpret_cast<void*>(&HookDP)) {
+        void* prev = PatchVTableSlot(vtbl, VTBL_DRAWPRIMITIVE, reinterpret_cast<void*>(&HookDP));
+        g_oDP = reinterpret_cast<PFN_DP>(prev);
+        LogFmt("HOOK DP    -> oDP=%s", FormatOwnerOffset(prev).c_str());
     }
-
-    bool anyPatched = false;
-    for (int i = 0; i < 6; ++i) {
-        if (warnWrap[i]) {
-            char buf[96];
-            FormatAddr(curFns[i], buf, sizeof(buf));
-            WriteLog("WARN: vtable[%u] dibungkus mod lain (%s); tidak ditimpa balik.",
-                     static_cast<unsigned int>(kHookSlots[i]), buf);
-        }
-        if (shouldPatch[i]) {
-            if (PatchVtableSlot(vtbl, kHookSlots[i], GetHookFuncByIndex(i))) {
-                anyPatched = true;
-            }
-        }
-    }
-
-    if (isNewVtbl || anyPatched) {
-        char sDIP[96], sRT[96];
-        FormatAddr(savedFns[3], sDIP, sizeof(sDIP));
-        FormatAddr(savedFns[1], sRT, sizeof(sRT));
-        WriteLog("OK: Hook terpasang dev=0x%08X vtbl=0x%08X oSetRT=%s oDIP=%s",
-                 static_cast<unsigned int>(reinterpret_cast<uintptr_t>(dev)),
-                 static_cast<unsigned int>(vtblKey), sRT, sDIP);
-    }
-
-    if (devChanged) {
-        g_lastDev = dev;
-        g_lastVtbl = vtbl;
-        g_bbDirty.store(true);
+    if (vtbl[VTBL_DRAWINDEXED] != reinterpret_cast<void*>(&HookDIP)) {
+        void* prev = PatchVTableSlot(vtbl, VTBL_DRAWINDEXED, reinterpret_cast<void*>(&HookDIP));
+        g_oDIP = reinterpret_cast<PFN_DIP>(prev);
+        LogFmt("HOOK DIP   -> oDIP=%s", FormatOwnerOffset(prev).c_str());
     }
 }
 
-static void RestoreAllVtables() {
-    std::lock_guard<std::mutex> lock(g_vtblMtx);
-    for (const auto& kv : g_origByVtbl) {
-        void** vtbl = reinterpret_cast<void**>(kv.first);
-        for (int i = 0; i < 6; ++i) {
-            RestoreVtableSlot(vtbl, kHookSlots[i], GetHookFuncByIndex(i), kv.second.fn[i]);
-        }
-    }
-    g_origByVtbl.clear();
-}
-
-static DWORD WINAPI InitThread(LPVOID) {
-    BuildPaths();
+static DWORD WINAPI WatcherThread(LPVOID) {
+    g_baseDir = GetDirOfModule(g_selfMod);
+    g_iniPath = g_baseDir + "00_mattext_bypass.ini";
+    g_logPath = g_baseDir + "00_mattext_bypass.log";
     LoadConfig();
-    WriteLog("00_mattext_bypass patch+diag start | Enabled=%d Mode=%d DevicePtrAddr=0x%X",
-             g_cfg.enabled ? 1 : 0, g_cfg.mode, static_cast<unsigned int>(g_cfg.devicePtrAddr));
 
-    while (g_running.load()) {
-        if (!g_hD3D9) g_hD3D9 = GetModuleHandleA("d3d9.dll");
-        void* devRaw = nullptr;
-        if (g_hD3D9 && SafeReadPtrRaw(reinterpret_cast<const void*>(g_cfg.devicePtrAddr), &devRaw) && devRaw) {
-            break;
-        }
+    fopen_s(&g_logFile, g_logPath.c_str(), "a");
+    LogFmt("INIT Enabled=%d Mode=%d OffscreenPatch=%d PS3IgnoreVertexColor=%d "
+           "Dumps(normal=%d,rgb0=%d)",
+           g_cfg.enabled, g_cfg.mode, g_cfg.offscreenPatch, g_cfg.ps3IgnoreVertexColor,
+           g_cfg.maxNormalDumps, g_cfg.maxRgbZeroDumps);
+
+    IDirect3DDevice9* dev = nullptr;
+    while ((dev = SafeGetGameDevice()) == nullptr) {
         Sleep(100);
     }
-    if (!g_running.load()) return 0;
 
-    DWORD lastSummary = GetTickCount();
-    while (g_running.load()) {
-        void* devRaw = nullptr;
-        if (SafeReadPtrRaw(reinterpret_cast<const void*>(g_cfg.devicePtrAddr), &devRaw) && devRaw) {
-            EnsureDeviceHooked(reinterpret_cast<IDirect3DDevice9*>(devRaw));
+    UpdateBackbufferInfo(dev);
+    LogFmt("DEVICE=0x%08X bb=%ux%u(f=%u)",
+           static_cast<unsigned>(reinterpret_cast<uintptr_t>(dev)),
+           g_bbW, g_bbH, static_cast<unsigned>(g_bbFmt));
+
+    DWORD lastBeat = GetTickCount();
+    for (;;) {
+        IDirect3DDevice9* cur = SafeGetGameDevice();
+        if (cur) {
+            CheckAndRefreshHooks(cur);
         }
 
         DWORD now = GetTickCount();
-        if (static_cast<DWORD>(now - lastSummary) >= 5000) {
-            lastSummary = now;
-            size_t tracked = 0;
-            {
-                std::lock_guard<std::mutex> lock(g_rtMtx);
-                tracked = g_trackedTexs.size();
-            }
-            WriteLog("HEARTBEAT trackedRTs=%u offscreenDraws=%u worldHits=%u dumps=%d",
-                     static_cast<unsigned int>(tracked),
-                     g_totalOffscreenDraws.load(), g_totalWorldHits.load(), g_dumpCount.load());
+        if (now - lastBeat >= 5000) {
+            lastBeat = now;
+            LogFmt("STATS trackedRTs=%u offscreenDraws=%llu worldHits=%llu staleEvicted=%llu dumps=%u",
+                   g_trackedCount.load(),
+                   static_cast<unsigned long long>(g_offscreenDraws.load()),
+                   static_cast<unsigned long long>(g_worldHits.load()),
+                   static_cast<unsigned long long>(g_staleEvicted.load()),
+                   g_dumpIdx.load());
         }
-        Sleep(200);
+        Sleep(250);
     }
     return 0;
 }
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpvReserved) {
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
-        g_hSelf = hModule;
+        g_selfMod = hModule;
         DisableThreadLibraryCalls(hModule);
-        g_running.store(true);
-        g_hThread = CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);
+        InitializeCriticalSection(&g_logCs);
+        InitializeCriticalSection(&g_stateCs);
+        HANDLE hThread = CreateThread(nullptr, 0, WatcherThread, nullptr, 0, nullptr);
+        if (hThread) CloseHandle(hThread);
     } else if (reason == DLL_PROCESS_DETACH) {
-        g_running.store(false);
-        if (!lpvReserved) {
-            if (g_hThread) {
-                WaitForSingleObject(g_hThread, 2000);
-                CloseHandle(g_hThread);
-                g_hThread = nullptr;
-            }
-            SafeRelease(g_fallbackPS3);
-            RestoreAllVtables();
-        } else if (g_hThread) {
-            CloseHandle(g_hThread);
-            g_hThread = nullptr;
+        EnterCriticalSection(&g_logCs);
+        if (g_logFile) {
+            std::fclose(g_logFile);
+            g_logFile = nullptr;
         }
+        LeaveCriticalSection(&g_logCs);
     }
     return TRUE;
 }
