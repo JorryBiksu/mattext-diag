@@ -574,6 +574,137 @@ static void DumpGameHooks() {
     LogFmt("GAMEHOOK total=%d", n);
 }
 
+// ============================================================================
+// v10 PROBE: follow SA-MP's object draw path (samp.dll 0.3.7-R5 offsets only)
+// Counting only; every hook calls the original.
+// ============================================================================
+extern "C" {
+    volatile LONG g_pEarly = 0, g_pLate = 0, g_pObjE = 0, g_pObjL = 0, g_pDrawIm = 0;
+    void* g_oEarly = nullptr; void* g_oLate = nullptr; void* g_oObjE = nullptr;
+    void* g_oObjL = nullptr;  void* g_oDrawIm = nullptr;
+}
+#define PROBE_THUNK(name, cnt, orig) \
+    __attribute__((naked)) static void name() { \
+        __asm__ __volatile__("lock incl _" #cnt "\n\t jmp *_" #orig "\n"); }
+PROBE_THUNK(PtEarly,  g_pEarly,  g_oEarly)    // call at 0x53DFDD
+PROBE_THUNK(PtLate,   g_pLate,   g_oLate)     // call at 0x53E019
+PROBE_THUNK(PtObjE,   g_pObjE,   g_oObjE)     // object draw, early list
+PROBE_THUNK(PtObjL,   g_pObjL,   g_oObjL)     // object draw, late list
+PROBE_THUNK(PtDrawIm, g_pDrawIm, g_oDrawIm)   // -> RenderOneNonRoad
+
+typedef void (__thiscall *PFN_ObjRender)(void*);
+static PFN_ObjRender g_oObjRender = nullptr;
+static uintptr_t g_probeSamp = 0;
+static volatile bool g_pInRender = false;
+static uint32_t g_pCurDip = 0, g_pCurTag = 0, g_pCurTex = 0;
+static uint32_t g_pRender = 0, g_pSampObj = 0, g_pMatObj = 0, g_pMatDip = 0,
+                g_pMatNoDip = 0, g_pMatSetTex = 0, g_pMatTag = 0, g_pObjLogs = 0;
+static void* g_pSeen[32] = {};
+
+// SA-MP object currently being rendered, only if it carries material/text
+static BYTE* ProbeMatObj() {
+    if (!g_pInRender) return nullptr;
+    BYTE* o = *reinterpret_cast<BYTE**>(g_probeSamp + 0x1516E0);
+    if (!o || *reinterpret_cast<DWORD*>(o + 0x118B) == 0) return nullptr;
+    return o;
+}
+
+static void __fastcall HkObjRender(void* self, void*) {
+    ++g_pRender;
+    const bool outer = g_pInRender;
+    g_pCurDip = g_pCurTag = g_pCurTex = 0;
+    g_pInRender = true;
+    g_oObjRender(self);
+    BYTE* samp = *reinterpret_cast<BYTE**>(g_probeSamp + 0x1516E0);
+    BYTE* o = ProbeMatObj();
+    g_pInRender = outer;
+    if (samp) ++g_pSampObj;
+    if (!o) return;
+    ++g_pMatObj;
+    if (g_pCurDip) ++g_pMatDip; else ++g_pMatNoDip;
+    for (int i = 0; i < 32; ++i) {
+        if (g_pSeen[i] == o) return;
+        if (!g_pSeen[i]) {
+            g_pSeen[i] = o;
+            ++g_pObjLogs;
+            LogFmt("PROBE_OBJ #%u obj=0x%08X draws=%u setTex=%u bakedBinds=%u",
+                   g_pObjLogs, static_cast<unsigned>(reinterpret_cast<uintptr_t>(o)),
+                   g_pCurDip, g_pCurTex, g_pCurTag);
+            return;
+        }
+    }
+}
+
+// redirect an E8 call if it still points at the expected samp function
+static bool ProbeCall(uintptr_t site, uintptr_t expect, void* thunk, void** orig) {
+    BYTE* c = reinterpret_cast<BYTE*>(site);
+    if (c[0] != 0xE8) return false;
+    int32_t rel = 0;
+    std::memcpy(&rel, c + 1, 4);
+    if (site + 5 + rel != expect) return false;
+    DWORD old = 0;
+    if (!VirtualProtect(c, 5, PAGE_EXECUTE_READWRITE, &old)) return false;
+    *orig = reinterpret_cast<void*>(expect);
+    rel = static_cast<int32_t>(reinterpret_cast<uintptr_t>(thunk) - (site + 5));
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(c + 1), rel);
+    VirtualProtect(c, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), c, 5);
+    return true;
+}
+
+static void ProbeInstall() {
+    static bool done = false;
+    if (done) return;
+    const uintptr_t samp = reinterpret_cast<uintptr_t>(GetModuleHandleA("samp.dll"));
+    if (!samp) return;
+    // R5 signature: "mov eax, 0x59F180" inside the CObject::Render hook
+    static const BYTE sig[5] = {0xB8, 0x80, 0xF1, 0x59, 0x00};
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(
+        samp + reinterpret_cast<const IMAGE_DOS_HEADER*>(samp)->e_lfanew);
+    if (nt->OptionalHeader.SizeOfImage < 0x160000 ||
+        std::memcmp(reinterpret_cast<const void*>(samp + 0xA4630), sig, 5) != 0) {
+        LogFmt("PROBE off: samp.dll is not 0.3.7-R5");
+        done = true;
+        return;
+    }
+    // wait until samp has installed its own game hooks
+    if (*reinterpret_cast<const BYTE*>(0x53E019) != 0xE8) return;
+    static DWORD since = 0;
+    if (!since) since = GetTickCount();
+    if (GetTickCount() - since < 3000) return;
+    done = true;
+    g_probeSamp = samp;
+
+    const bool a = ProbeCall(0x53DFDD, samp + 0xA5090, reinterpret_cast<void*>(&PtEarly), &g_oEarly);
+    const bool b = ProbeCall(0x53E019, samp + 0xA50D0, reinterpret_cast<void*>(&PtLate), &g_oLate);
+    const bool c = ProbeCall(samp + 0x12BBD, samp + 0xA9F90, reinterpret_cast<void*>(&PtObjE), &g_oObjE);
+    const bool d = ProbeCall(samp + 0x12DCB, samp + 0xA9F90, reinterpret_cast<void*>(&PtObjL), &g_oObjL);
+    const bool e = ProbeCall(samp + 0xAA0B0, samp + 0xA8F60, reinterpret_cast<void*>(&PtDrawIm), &g_oDrawIm);
+
+    void** slot = reinterpret_cast<void**>(0x866FA8);   // CObject vtable: Render
+    void* cur = *slot;
+    LogFmt("PROBE vtRender=%s (samp hook %s)", FormatOwnerOffset(cur).c_str(),
+           reinterpret_cast<uintptr_t>(cur) == samp + 0xA4570 ? "intact" : "REPLACED");
+    DWORD old = 0;
+    bool f = false;
+    if (VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &old)) {
+        g_oObjRender = reinterpret_cast<PFN_ObjRender>(cur);
+        *slot = reinterpret_cast<void*>(&HkObjRender);
+        VirtualProtect(slot, sizeof(void*), old, &old);
+        f = true;
+    }
+    LogFmt("PROBE installed early=%d late=%d objE=%d objL=%d drawIm=%d render=%d", a, b, c, d, e, f);
+}
+
+static void ProbeReport() {
+    if (!g_probeSamp) return;
+    LogFmt("PROBE early=%ld late=%ld objEarly=%ld objLate=%ld drawImm=%ld render=%u "
+           "sampObj=%u matObj=%u matDrawn=%u matNotDrawn=%u matSetTex=%u bakedBinds=%u",
+           g_pEarly, g_pLate, g_pObjE, g_pObjL, g_pDrawIm, g_pRender, g_pSampObj,
+           g_pMatObj, g_pMatDip, g_pMatNoDip, g_pMatSetTex, g_pMatTag);
+    LogFmt("PROBE vtRender now=%s", FormatOwnerOffset(*reinterpret_cast<void**>(0x866FA8)).c_str());
+}
+
 static bool IsPowerOfTwo(UINT v) {
     return v != 0 && (v & (v - 1)) == 0;
 }
@@ -1000,8 +1131,8 @@ static HRESULT ExecutePatchedDraw(IDirect3DDevice9* self, DrawKind kind, const c
     TlsFlagGuard guard(g_tlsInDraw);
 
     switch (kind) {
-        case DrawKind::DP:    g_totalDP.fetch_add(1, std::memory_order_relaxed); break;
-        case DrawKind::DIP:   g_totalDIP.fetch_add(1, std::memory_order_relaxed); break;
+        case DrawKind::DP: g_totalDP.fetch_add(1, std::memory_order_relaxed); if (ProbeMatObj()) ++g_pCurDip; break;
+        case DrawKind::DIP: g_totalDIP.fetch_add(1, std::memory_order_relaxed); if (ProbeMatObj()) ++g_pCurDip; break;
         case DrawKind::DPUP:  g_totalDPUP.fetch_add(1, std::memory_order_relaxed); break;
         case DrawKind::DIPUP: g_totalDIPUP.fetch_add(1, std::memory_order_relaxed); break;
     }
@@ -1603,8 +1734,12 @@ static HRESULT HookSetTex_Impl(IDirect3DDevice9* self, DWORD stage,
 
     uintptr_t ptr = reinterpret_cast<uintptr_t>(pTex);
 
+    const bool probeMat = ProbeMatObj() != nullptr;
+    if (probeMat) { ++g_pCurTex; ++g_pMatSetTex; }
+
     if (RtTag* tag = GetRtTag(pTex)) {
         ++g_tagBinds;
+        if (probeMat) { ++g_pCurTag; ++g_pMatTag; }
         if (tag->binds++ == 0) {
             LogFmt("TAG_BIND #%u caller=%s stage=%u boundPtr=0x%08X bakedPtr=0x%08X",
                    tag->serial, FormatOwnerOffset(callerAddr).c_str(), stage,
@@ -2082,7 +2217,7 @@ static DWORD WINAPI WatcherThread(LPVOID) {
             g_logFile = std::fopen(g_logPath.c_str(), "a");
         }
     }
-    LogFmt("INIT v9 Enabled=%d Mode=%d OffscreenPatch=%d PS3IgnoreVertexColor=%d "
+    LogFmt("INIT v10 Enabled=%d Mode=%d OffscreenPatch=%d PS3IgnoreVertexColor=%d "
            "EnableDumps=%d UseStackTrace=%d LogUntrackedRT=%d LogNonRtOddAspect=%d",
            g_cfg.enabled, g_cfg.mode, g_cfg.offscreenPatch, g_cfg.ps3IgnoreVertexColor,
            g_cfg.enableDumps, g_cfg.useStackTrace, g_cfg.logUntrackedRT, g_cfg.logNonRtOddAspect);
@@ -2154,7 +2289,9 @@ static DWORD WINAPI WatcherThread(LPVOID) {
             LogFmt("STATS_TAG live=%u dead=%u binds=%u draws=%u ptrMismatch=%u paintTest=%d",
                    g_liveTags.load(), g_tagDead.load(), g_tagBinds.load(),
                    g_tagDraws.load(), g_tagOnly.load(), g_cfg.paintTest);
+            ProbeReport();
         }
+        ProbeInstall();
         Sleep(50);
     }
     return 0;
