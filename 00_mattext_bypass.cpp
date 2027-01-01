@@ -103,6 +103,7 @@ struct Config {
     int maxReadbackLogs      = 60;
     int maxNormalDumps       = 6;
     int maxRgbZeroDumps      = 6;
+    int keepTextSwap         = 1;   // 1=do not put original textures back after samp draws a text object
     int paintTest            = 0;   // 1=fill every candidate RT with magenta after baking
 };
 
@@ -327,6 +328,7 @@ static void LoadConfig() {
     g_cfg.mode                 = GetPrivateProfileIntA("Config", "Mode", 1, g_iniPath.c_str());
     g_cfg.offscreenPatch       = GetPrivateProfileIntA("Config", "OffscreenPatch", 1, g_iniPath.c_str());
     g_cfg.ps3IgnoreVertexColor = GetPrivateProfileIntA("Config", "PS3IgnoreVertexColor", 0, g_iniPath.c_str());
+    g_cfg.keepTextSwap         = GetPrivateProfileIntA("Config", "KeepTextSwap", 1, g_iniPath.c_str());
     g_cfg.enableDumps          = GetPrivateProfileIntA("Config", "EnableDumps", 1, g_iniPath.c_str());
     g_cfg.useStackTrace        = GetPrivateProfileIntA("Config", "UseStackTrace", 1, g_iniPath.c_str());
     g_cfg.logUntrackedRT       = GetPrivateProfileIntA("Config", "LogUntrackedRT", 1, g_iniPath.c_str());
@@ -601,6 +603,12 @@ static uint32_t g_pRender = 0, g_pSampObj = 0, g_pMatObj = 0, g_pMatDip = 0,
                 g_pMatNoDip = 0, g_pMatSetTex = 0, g_pMatTag = 0, g_pObjLogs = 0;
 static void* g_pSeen[32] = {};
 
+static void ProbeMatDraw() {
+    static uint32_t n = 0;
+    ++g_pCurDip;
+    if (n < 3) LogStack("matdraw", ++n);
+}
+
 // SA-MP object currently being rendered, only if it carries material/text
 static BYTE* ProbeMatObj() {
     if (!g_pInRender) return nullptr;
@@ -652,6 +660,25 @@ static bool ProbeCall(uintptr_t site, uintptr_t expect, void* thunk, void** orig
     return true;
 }
 
+// FIX attempt: samp puts the original material textures back right after
+// CObject::Render (call at samp+0xA9ED5, callback samp+0xA8B50). A renderer
+// that draws later then sees the blank texture. NOP only that call.
+static void KeepTextSwap(uintptr_t samp) {
+    BYTE* c = reinterpret_cast<BYTE*>(samp + 0xA9ED5);
+    int32_t rel = 0;
+    std::memcpy(&rel, c + 1, 4);
+    if (c[0] != 0xE8 || samp + 0xA9EDA + rel != samp + 0xB14C0) {
+        LogFmt("FIX KeepTextSwap: unexpected bytes, not applied");
+        return;
+    }
+    DWORD old = 0;
+    if (!VirtualProtect(c, 5, PAGE_EXECUTE_READWRITE, &old)) return;
+    std::memset(c, 0x90, 5);
+    VirtualProtect(c, 5, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), c, 5);
+    LogFmt("FIX KeepTextSwap applied");
+}
+
 static void ProbeInstall() {
     static bool done = false;
     if (done) return;
@@ -667,13 +694,21 @@ static void ProbeInstall() {
         done = true;
         return;
     }
-    // wait until samp has installed its own game hooks
-    if (*reinterpret_cast<const BYTE*>(0x53E019) != 0xE8) return;
-    static DWORD since = 0;
-    if (!since) since = GetTickCount();
-    if (GetTickCount() - since < 3000) return;
+    // 0x53E019 is a call in the stock game too, so check the targets: wait
+    // until samp owns both the draw call and the CObject::Render slot
+    const uintptr_t site = 0x53E019;
+    int32_t siteRel = 0;
+    std::memcpy(&siteRel, reinterpret_cast<const void*>(site + 1), 4);
+    const bool callReady = site + 5 + siteRel == samp + 0xA50D0;
+    const bool slotReady = *reinterpret_cast<const uintptr_t*>(0x866FA8) == samp + 0xA4570;
+    static DWORD callSince = 0;
+    if (!callReady) return;
+    if (!callSince) callSince = GetTickCount();
+    // slot taken by someone else: give up waiting after 30s and report it
+    if (!slotReady && GetTickCount() - callSince < 30000) return;
     done = true;
     g_probeSamp = samp;
+    if (g_cfg.keepTextSwap) KeepTextSwap(samp);
 
     const bool a = ProbeCall(0x53DFDD, samp + 0xA5090, reinterpret_cast<void*>(&PtEarly), &g_oEarly);
     const bool b = ProbeCall(0x53E019, samp + 0xA50D0, reinterpret_cast<void*>(&PtLate), &g_oLate);
@@ -1131,8 +1166,8 @@ static HRESULT ExecutePatchedDraw(IDirect3DDevice9* self, DrawKind kind, const c
     TlsFlagGuard guard(g_tlsInDraw);
 
     switch (kind) {
-        case DrawKind::DP: g_totalDP.fetch_add(1, std::memory_order_relaxed); if (ProbeMatObj()) ++g_pCurDip; break;
-        case DrawKind::DIP: g_totalDIP.fetch_add(1, std::memory_order_relaxed); if (ProbeMatObj()) ++g_pCurDip; break;
+        case DrawKind::DP: g_totalDP.fetch_add(1, std::memory_order_relaxed); if (ProbeMatObj()) ProbeMatDraw(); break;
+        case DrawKind::DIP: g_totalDIP.fetch_add(1, std::memory_order_relaxed); if (ProbeMatObj()) ProbeMatDraw(); break;
         case DrawKind::DPUP:  g_totalDPUP.fetch_add(1, std::memory_order_relaxed); break;
         case DrawKind::DIPUP: g_totalDIPUP.fetch_add(1, std::memory_order_relaxed); break;
     }
@@ -1735,7 +1770,25 @@ static HRESULT HookSetTex_Impl(IDirect3DDevice9* self, DWORD stage,
     uintptr_t ptr = reinterpret_cast<uintptr_t>(pTex);
 
     const bool probeMat = ProbeMatObj() != nullptr;
-    if (probeMat) { ++g_pCurTex; ++g_pMatSetTex; }
+    if (probeMat) {
+        ++g_pCurTex; ++g_pMatSetTex;
+        static uint32_t shown = 0;
+        static void* seen[40] = {};
+        bool known = false;
+        for (uint32_t i = 0; i < shown; ++i) known = known || seen[i] == pTex;
+        if (!known && shown < 40) {
+            seen[shown++] = pTex;
+            D3DSURFACE_DESC d{};
+            if (pTex->GetType() == D3DRTYPE_TEXTURE)
+                static_cast<IDirect3DTexture9*>(pTex)->GetLevelDesc(0, &d);
+            RtTag* t = GetRtTag(pTex);
+            LogFmt("PROBE_TEX tex=0x%08X %ux%u f=%u stage=%u textTag=%u caller=%s",
+                   static_cast<unsigned>(ptr), d.Width, d.Height,
+                   static_cast<unsigned>(d.Format), stage, t ? t->serial : 0,
+                   FormatOwnerOffset(callerAddr).c_str());
+            if (t) t->Release();
+        }
+    }
 
     if (RtTag* tag = GetRtTag(pTex)) {
         ++g_tagBinds;
@@ -2217,7 +2270,7 @@ static DWORD WINAPI WatcherThread(LPVOID) {
             g_logFile = std::fopen(g_logPath.c_str(), "a");
         }
     }
-    LogFmt("INIT v10 Enabled=%d Mode=%d OffscreenPatch=%d PS3IgnoreVertexColor=%d "
+    LogFmt("INIT v12 Enabled=%d Mode=%d OffscreenPatch=%d PS3IgnoreVertexColor=%d "
            "EnableDumps=%d UseStackTrace=%d LogUntrackedRT=%d LogNonRtOddAspect=%d",
            g_cfg.enabled, g_cfg.mode, g_cfg.offscreenPatch, g_cfg.ps3IgnoreVertexColor,
            g_cfg.enableDumps, g_cfg.useStackTrace, g_cfg.logUntrackedRT, g_cfg.logNonRtOddAspect);
